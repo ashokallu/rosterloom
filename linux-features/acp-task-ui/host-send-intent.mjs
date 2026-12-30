@@ -470,6 +470,14 @@ export function attachSendIntent(ledger, { root, locked, bootId }) {
       return record ? {...publicView(record, record.tombstone ? "expired" : "read"),dispatcherCurrent:record.dispatcherBootId===bootId} : null;
     });
   }
+  // Whether one host instance dispatched both sends. A dispatcher identity
+  // lasts for one ledger, and so for one set of host launch services.
+  async function sendIntentsShareDispatcher(parentTaskId, firstIntentId, secondIntentId) {
+    return locked(async () => {
+      const [first, second] = [await readIntent(parentTaskId, firstIntentId), await readIntent(parentTaskId, secondIntentId)];
+      return typeof first?.dispatcherBootId === "string" && first.dispatcherBootId === second?.dispatcherBootId;
+    });
+  }
   async function updateSendIntent(parentTaskId, intentId, patch) {
     return locked(async () => {
       const record = await readIntent(parentTaskId, intentId);
@@ -624,6 +632,6 @@ export function attachSendIntent(ledger, { root, locked, bootId }) {
         settlementRoute: null, settlementSequence: null });
     });
   }
-  return { reserveSendIntent, readSendIntent, updateSendIntent, publishQueuedSendIntent,
+  return { reserveSendIntent, readSendIntent, sendIntentsShareDispatcher, updateSendIntent, publishQueuedSendIntent,
     recoverQueuedSendIntent, bindSettlementIdentity, holdSettlementIdentity };
 }

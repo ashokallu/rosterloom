@@ -2014,7 +2014,7 @@ export function createChildTaskStore({ rootDir, storageBackend } = {}) {
   }
 
   async function settleInterruptedResumeForReplacement({ childId, parentTaskId, attemptId,
-    expectedBinding, scopeDigest = "confined-drained", verifyQuiescent } = {}) {
+    expectedBinding, scopeDigest = "confined-drained", neverLaunched = false, verifyQuiescent } = {}) {
     return serialize(async () => {
       requireId(childId, "childId");
       requireId(attemptId, "attemptId");
@@ -2028,11 +2028,16 @@ export function createChildTaskStore({ rootDir, storageBackend } = {}) {
       if (resume.promptFree === false && typeof resume.promptMessageId === "string") {
         const message = record.messages.find(item => item.messageId === resume.promptMessageId);
         const prior = [...(record.activity ?? [])].reverse().find(item => item.messageId === resume.promptMessageId);
-        if (message && message.actor !== "agent" && prior?.stage === "recorded") {
+        // Proof that the attempt never launched also settles a prompt that an
+        // earlier host marked unconfirmed: it cannot have been sent.
+        const unsent = neverLaunched === true && prior?.stage === "failed-unconfirmed" &&
+          prior.prelaunchInterrupted !== true && record.activity.every(item =>
+            item.messageId !== resume.promptMessageId || ["recorded", "failed-unconfirmed"].includes(item.stage));
+        if (message && message.actor !== "agent" && (prior?.stage === "recorded" || unsent)) {
           record.activity.push({
             messageId: message.messageId,
             stage: "failed-unconfirmed",
-            ...(resume.contactPossible === false ? { prelaunchInterrupted: true } : {}),
+            ...(resume.contactPossible === false || neverLaunched === true ? { prelaunchInterrupted: true } : {}),
             at: new Date().toISOString(),
             ...(prior.sourceTurnId === undefined ? {} : { sourceTurnId: prior.sourceTurnId }),
             ...(prior.sourceCallId === undefined ? {} : { sourceCallId: prior.sourceCallId }),

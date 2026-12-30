@@ -1,3 +1,5 @@
+import { AsyncLocalStorage } from 'node:async_hooks';
+
 const DAY_MS = 24 * 60 * 60_000;
 
 // A freshness hint only. Never manufacture a choice or infer that a model
@@ -93,6 +95,33 @@ export function beforeTransportRefusal(error) {
   return error;
 }
 export const isBeforeTransportRefusal = error => beforeTransportRefusals.has(error);
+
+// Counts the transports one resume asked for, so a resume that failed before
+// asking for any can say so. Every adapter launch goes through witnessLaunch.
+const resumeWitness = new AsyncLocalStorage();
+export function witnessLaunch(start) {
+  return async (...args) => {
+    const witness = resumeWitness.getStore();
+    if (witness) witness.launches += 1;
+    const launched = await start(...args);
+    // The launcher itself proved that this request started nothing.
+    if (witness && launched?.transport == null && isBeforeTransportRefusal(launched?.startupError))
+      witness.launches -= 1;
+    return launched;
+  };
+}
+export function witnessResume(open) {
+  return async (...args) => {
+    // A router's inner adapter reports to the resume that called it.
+    if (resumeWitness.getStore()?.open) return open(...args);
+    const witness = { launches: 0, open: true };
+    try { return await resumeWitness.run(witness, () => open(...args)); }
+    catch (error) {
+      if (witness.launches === 0 && error instanceof Error) beforeTransportRefusal(error);
+      throw error;
+    } finally { witness.open = false; }
+  };
+}
 
 // An adapter may brand only a failure observed strictly before writing a
 // session/prompt frame. A serialized error, provider response, or post-write

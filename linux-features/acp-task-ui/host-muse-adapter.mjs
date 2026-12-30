@@ -4,7 +4,7 @@
 // on an ordinary turn, and no automatic re-prompt of any kind.
 
 import { createSessionEffortSetter } from "./host-agent-config.mjs";
-import { isBeforeTransportRefusal } from "./host-catalog-lease.mjs";
+import { isBeforeTransportRefusal, witnessLaunch, witnessResume } from "./host-catalog-lease.mjs";
 import { createHash, randomUUID } from "node:crypto";
 import { agentFailureShape as failureShape, classifyAgentFailure as classifyFailureText, sanitizeAgentSignals,
   agentProviderTurnSignals } from './agent-failure-signals.mjs';
@@ -400,7 +400,7 @@ export async function createMuseReadOnlyAdapter(options = {}) {
         throw Error('Muse trusted-host workspace changed');
     };
     assertTargetCurrent();
-    const pending = Promise.resolve().then(() => options.createTrustedHostTransport({
+    const pending = Promise.resolve().then(() => witnessLaunch(options.createTrustedHostTransport)({
       childId, projectRoot, worktree, targetMode, target, modelId: selection.modelId,
       effortId: selection.effortId, trustedHost, diagnostics,
       workspaceClaim: Object.freeze({ targetMode, root }), assertTargetCurrent }));
@@ -456,7 +456,7 @@ export async function createMuseReadOnlyAdapter(options = {}) {
     }
     const instance = hostMode ? await createHostInstance({ childId, projectRoot, targetMode, target, worktree,
       checkoutWriterProof, verifyCurrentCheckout, selection, trustedHost, writerScopeAuthority, diagnostics }) :
-      await options.createConfinedInstance({ ...(projectRoot === null ? {} : { projectRoot }), target,
+      await witnessLaunch(options.createConfinedInstance)({ ...(projectRoot === null ? {} : { projectRoot }), target,
         modelId: selection.modelId, effortId: selection.effortId, targetMode, childId, priorChildId,
         ...(selection?.toolNetworkDisabled === true ? { toolNetworkDisabled: true } : {}),
         ...(diagnostics === null ? {} : { diagnostics }),
@@ -831,7 +831,7 @@ export async function createMuseReadOnlyAdapter(options = {}) {
     trustedHostTargetModes: Object.freeze(hostCapable ? ['read-only', 'isolated-worktree', 'current-branch'] : []),
     readOnlyRole: { roleId: "muse-readonly-contributor" },
     worktreeRole: { roleId: "muse-worktree-contributor" },
-    readinessCheck, discoverModelOptions, resolveTarget, createSession, resumeSession, sendMessage, setSessionEffort, cancel, shutdown,
+    readinessCheck, discoverModelOptions, resolveTarget, createSession, resumeSession: witnessResume(resumeSession), sendMessage, setSessionEffort, cancel, shutdown,
     liveUsage,
     // Observed only: the host compares the two before it sends a follow-up.
     sessionRuntime: async childId => {

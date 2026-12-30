@@ -6,7 +6,7 @@ import path from 'node:path';
 import { validAgentSignals } from './agent-failure-signals.mjs';
 import { readVersionedRecord } from './host-release-contracts.mjs';
 import { isSettledTransportLoss } from './host-recovery-policy.mjs';
-import { isTrustedHostScopeReceipt, trustedHostBindingDigest, trustedHostUnboundScopeDigest,
+import { isTrustedHostScopeReceipt, trustedHostBindingDigest, trustedHostUnboundScopeDigest, trustedHostUnlaunchedResumeDigest,
   trustedHostScopeProvesResumeDrain, trustedHostScopeProvesHistoricalResumeDrain } from './host-trusted-host-scopes.mjs';
 import { codexResumeScope, isDrainedResumeRefusal } from './host-catalog-lease.mjs';
 import { RECONCILIATION_PROGRESS, isResumeClaimAwaitingRetirement } from './host-reconciliation-progress.mjs';
@@ -2353,9 +2353,17 @@ export function createChildTaskStore({ rootDir, fault, pollLockWaitMs } = {}) {
     let sawInProcessFence = false;
     let sawScopeCleanupFence = false;
     let postClaimTransportEmpty = false;
+    let neverLaunchedReceipt = false;
     let mutatedAfterRefusalWithoutRecon = false;
     for (const frame of postClaimFrames) {
       const body = frame.body;
+      if (body.kind === 'cleanup-proof' && body.reason === 'resume-never-launched' &&
+          body.attemptId === attemptId && claimedBinding?.sessionId && claimedBinding.connectionId &&
+          body.binding?.sessionId === claimedBinding.sessionId &&
+          body.binding?.connectionId === claimedBinding.connectionId) {
+        neverLaunchedReceipt = true;
+        continue;
+      }
       if (body.kind === 'cleanup-proof' && body.transportEmpty === true &&
           ['desktop-shutdown', 'owner-cancel-reconciliation', 'resume-attempt-cleanup'].includes(body.reason) &&
           body.attemptId === attemptId && claimedBinding?.sessionId && claimedBinding.connectionId &&
@@ -2440,7 +2448,8 @@ export function createChildTaskStore({ rootDir, fault, pollLockWaitMs } = {}) {
         return { ok: false, reason: 'other-recovery-fence', hasFence: true, priorBindingClosedBeforeClaim: false };
       }
       if (fence.reason === 'IN_PROCESS_RECONCILIATION') {
-        const allowCreateFailed = verifiedStartupFence ||
+        // Shutdown can replace the title; the exact attempt's receipt outlives it.
+        const allowCreateFailed = verifiedStartupFence || (allowPromptFailureEvidence && neverLaunchedReceipt) ||
           state.record.progress?.title === RECONCILIATION_PROGRESS.SESSION_CREATE_FAILED ||
           (allowPromptFailureEvidence && state.record.resumeState?.promptFree !== true &&
             state.record.progress?.title !== RECONCILIATION_PROGRESS.APP_RESTARTED);
@@ -2512,6 +2521,7 @@ export function createChildTaskStore({ rootDir, fault, pollLockWaitMs } = {}) {
       hasFence: Boolean(fence),
       priorBindingClosedBeforeClaim,
       postClaimTransportEmpty,
+      neverLaunchedReceipt,
       requiresExactResumeDrain: restartFence || verifiedStartupFence,
       verifiedStartupFence,
       promptFree: state.record.resumeState?.promptFree === true,
@@ -2980,8 +2990,68 @@ export function createChildTaskStore({ rootDir, fault, pollLockWaitMs } = {}) {
     return { ...body, childId };
   }
 
-  api.readScopeRefusalChain = async ({ childId, scopeOperation, allowHeldResponseObserved = false }) => {
+  // The newest dispatch operation that was not proven unsent, and the target
+  // binding in force without the unsent ones. A resume refused before launch
+  // leaves its preparing frame and may leave a binding for a checkout epoch
+  // that was rolled back; neither ever held a scope.
+  api.readSentDispatchScope = async ({ childId, ownerEpoch, isUnsent }) => {
     const state = await scopeProofSnapshot(childId);
+    const unsent = new Set();
+    let operation = null, binding = null, unactivated = false;
+    for await (const { body } of scopeProofFrames(childId, state)) {
+      if (body.kind === 'target-binding' && binding === null) {
+        if (body.ownerEpoch > ownerEpoch) unactivated = true;
+        else binding = body;
+      } else if (body.kind === 'dispatch-operation' && operation === null) {
+        const candidate = boundDispatchOperation(state, body);
+        if (unsent.has(candidate.operationId)) return null;
+        if (await isUnsent(candidate) === true) {
+          unsent.add(candidate.operationId);
+          unactivated = false;
+        } else {
+          // A later epoch bound without an unsent attempt is not explained.
+          if (unactivated) return null;
+          operation = candidate;
+        }
+      }
+      if (operation !== null && binding !== null) break;
+    }
+    return operation !== null && binding !== null && await scopeProofHeadMatches({ childId, head: state.head })
+      ? structuredClone({ operation, binding }) : null;
+  };
+
+  // The operation of a resume that left only its preparing frame, and the last
+  // operation invoked before it, only if the saved connection was already
+  // bound when that one was invoked and has not changed since.
+  api.readResumeDispatchOrigin = async ({ childId }) => {
+    const state = await scopeProofSnapshot(childId);
+    let binding = null, attempted = null, sent = null, invoked = false;
+    for await (const { body } of scopeProofFrames(childId, state)) {
+      if (body.kind === 'record' && body.meta) {
+        binding ??= body.meta.binding ?? null;
+        if (!binding?.sessionId || !binding.connectionId ||
+            JSON.stringify(body.meta.binding) !== JSON.stringify(binding)) return null;
+        if (invoked) return await scopeProofHeadMatches({ childId, head: state.head })
+          ? structuredClone({ attempted, sent, binding }) : null;
+      }
+      if (body.kind !== 'dispatch-operation' || invoked) continue;
+      const operation = boundDispatchOperation(state, body);
+      if (attempted === null) {
+        if (operation.state !== 'preparing' || operation.promptMessageId != null) return null;
+        attempted = operation;
+        continue;
+      }
+      if (operation.operationId === attempted.operationId ||
+          (sent !== null && operation.operationId !== sent.operationId)) return null;
+      sent ??= operation;
+      invoked = operation.state === 'prompt-invoked';
+    }
+    return null;
+  };
+
+  api.readScopeRefusalChain = async ({ childId, scopeOperation, allowHeldResponseObserved = false, isUnsent = null }) => {
+    const state = await scopeProofSnapshot(childId);
+    const unsent = new Set();
     // Current-branch has no target-binding anchor. Its newest settled
     // operation is eligible for proof only if every later attempt was refused.
     if (scopeOperation === undefined && state.record.targetMode !== 'current-branch') return null;
@@ -2994,6 +3064,11 @@ export function createChildTaskStore({ rootDir, fault, pollLockWaitMs } = {}) {
         checkoutSettlement = body.hostScopeRecovery.checkoutScopeOperation;
       if (body.kind !== 'dispatch-operation') continue;
       const operation = boundDispatchOperation(state, body);
+      if (unsent.has(operation.operationId)) return null;
+      if (isUnsent !== null && await isUnsent(operation) === true) {
+        unsent.add(operation.operationId);
+        continue;
+      }
       if (later.length === 0 && checkoutSettlement !== null && operation.state === 'held' &&
           sameScopeOperation(operation, checkoutSettlement) &&
           await scopeProofHeadMatches({ childId, head: state.head }))
@@ -3783,7 +3858,7 @@ export function createChildTaskStore({ rootDir, fault, pollLockWaitMs } = {}) {
   });
   api.settleInterruptedResumeForReplacement = locked(async ({
     childId, parentTaskId, attemptId, expectedBinding, expectedHistoryHead, resumeDrainProof = null,
-    allowHistoricalScopeDrain = false, sameBoot = null, confinedDrainVerified = false, verifyQuiescent,
+    allowHistoricalScopeDrain = false, sameBoot = null, confinedDrainVerified = false, neverLaunchedVerified = false, verifyQuiescent,
   }) => {
     requireId(childId, 'childId');
     requireId(attemptId, 'attemptId');
@@ -3796,9 +3871,13 @@ export function createChildTaskStore({ rootDir, fault, pollLockWaitMs } = {}) {
       throw journalError('RESUME_RECONCILIATION_REQUIRED', 'Output or recovery hold prevents closing interrupted resume');
     }
     let scopeDigest = 'confined-drained';
+    let neverLaunched = false;
     if (record.accessMode === 'trusted-full-host') {
-      const digestFromProof = trustedHostUnboundScopeDigest(resumeDrainProof, childId);
-      const scopeOk = trustedHostScopeProvesResumeDrain(resumeDrainProof, childId, attemptId, record.binding) ||
+      const unlaunchedDigest = !fenceCheck.neverLaunchedReceipt && neverLaunchedVerified !== true ? null
+        : trustedHostUnlaunchedResumeDigest(resumeDrainProof, childId, attemptId, record.binding);
+      const digestFromProof = unlaunchedDigest ?? trustedHostUnboundScopeDigest(resumeDrainProof, childId);
+      const scopeOk = unlaunchedDigest !== null ||
+        trustedHostScopeProvesResumeDrain(resumeDrainProof, childId, attemptId, record.binding) ||
         (allowHistoricalScopeDrain === true &&
           trustedHostScopeProvesHistoricalResumeDrain(resumeDrainProof, childId, attemptId, record.binding,
             { priorBindingClosedBeforeClaim: fenceCheck.priorBindingClosedBeforeClaim, sameBoot }));
@@ -3806,13 +3885,16 @@ export function createChildTaskStore({ rootDir, fault, pollLockWaitMs } = {}) {
         throw journalError('RESUME_RECONCILIATION_REQUIRED', 'Trusted-host resume scope drain could not be verified');
       }
       scopeDigest = digestFromProof;
+      neverLaunched = unlaunchedDigest !== null;
     } else if (confinedDrainVerified !== true ||
         fenceCheck.priorBindingClosedBeforeClaim !== true ||
         (record.resumeState?.contactPossible === true && fenceCheck.postClaimTransportEmpty !== true)) {
       throw journalError('RESUME_RECONCILIATION_REQUIRED', 'Confined resume transport drain could not be verified');
+    } else {
+      neverLaunched = fenceCheck.neverLaunchedReceipt === true;
     }
     return legacy.settleInterruptedResumeForReplacement({
-      childId, parentTaskId, attemptId, expectedBinding, scopeDigest, verifyQuiescent,
+      childId, parentTaskId, attemptId, expectedBinding, scopeDigest, neverLaunched, verifyQuiescent,
     });
   });
   api.appendEvidence = locked(async ({ childId, kind, ...body }) => {

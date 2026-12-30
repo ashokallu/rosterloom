@@ -11,7 +11,7 @@
 // back to the confined launcher, and a confined launch never becomes a host one.
 
 import { createSessionEffortSetter } from "./host-agent-config.mjs";
-import { beforePromptWriteRefusal, claudeLimitedUntil, isBeforePromptWriteRefusal, isBeforeTransportRefusal } from "./host-catalog-lease.mjs";
+import { beforePromptWriteRefusal, claudeLimitedUntil, isBeforePromptWriteRefusal, isBeforeTransportRefusal, witnessLaunch, witnessResume } from "./host-catalog-lease.mjs";
 import { createHash, randomUUID } from "node:crypto";
 import { realpathSync, statSync } from "node:fs";
 import { homedir } from "node:os";
@@ -369,9 +369,9 @@ export async function createClaudeReadOnlyAdapter(options = {}) {
     if (trustedHost !== null && typeof createTrustedHostTransport !== "function") {
       throw new Error("Claude Code trusted-host transport is unavailable");
     }
-    const pending = Promise.resolve().then(() => trustedHost === null
+    const pending = Promise.resolve().then(witnessLaunch(() => trustedHost === null
       ? createConfinedTransport(params)
-      : createTrustedHostTransport({ ...params, trustedHost }));
+      : createTrustedHostTransport({ ...params, trustedHost })));
     pendingLaunches.add(pending);
     let launched;
     try { launched = await pending; }
@@ -1452,7 +1452,7 @@ export async function createClaudeReadOnlyAdapter(options = {}) {
     discoverModelOptions,
     resolveTarget,
     createSession,
-    resumeSession,
+    resumeSession: witnessResume(resumeSession),
     sendMessage,
     setSessionEffort,
     turnControls,

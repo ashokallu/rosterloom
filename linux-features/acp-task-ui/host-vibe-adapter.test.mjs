@@ -11,6 +11,7 @@ import { createVibeAdapter, vibeProjectToolPermission } from './host-vibe-adapte
 import { VIBE_CATALOG_MAX_AGE_MS } from './host-vibe-catalog.mjs';
 import { VIBE_FIXTURE_EFFORTS } from './host-vibe-effort.fixture.mjs';
 import { observeVibeSessionAccount, vibeAccountBinding } from './host-vibe-acp-session.mjs';
+import { isBeforeTransportRefusal, witnessResume } from './host-catalog-lease.mjs';
 import { assertRuntimeChangeStopsSession } from "./session-runtime.fixture.mjs";
 
 const featureDir = path.dirname(fileURLToPath(import.meta.url));
@@ -974,6 +975,16 @@ test('Vibe can resume a prior sessionId without a new session/new', async () => 
     assert.equal(resumed.sessionId, first.sessionId);
     await assert.rejects(adapter.resumeSession({ childId: 'vibe-resume-bad', sessionId: '',
       parentTaskId: 'vibe-parent', targetMode: 'read-only', target: '/workspace', selection }), /prior sessionId/);
+    const staleResume = { childId: 'vibe-resume-stale', sessionId: 'saved-session', parentTaskId: 'vibe-parent', targetMode: 'read-only', target: '/workspace',
+      selection: { ...selection, runtimeRevision: 'f'.repeat(64) } };
+    // Refused before it asked for a transport, so the host may retry the claim.
+    await assert.rejects(adapter.resumeSession(staleResume), error => /VIBE_SELECTION_STALE/.test(error.message) &&
+      isBeforeTransportRefusal(error));
+    // Once an accepted resume asks for its transport, a later failure is not such a refusal.
+    await assert.rejects(witnessResume(async () => {
+      await adapter.resumeSession({ ...staleResume, selection: selection });
+      throw Error('after launch');
+    })(), error => error.message === 'after launch' && !isBeforeTransportRefusal(error));
   } finally { assert.equal((await adapter.shutdown()).confirmedEmpty, true); }
 });
 

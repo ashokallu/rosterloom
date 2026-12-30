@@ -5,7 +5,7 @@ import { lstat, realpath, stat } from 'node:fs/promises';
 import { realpathSync, statSync } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
-import { isBeforeTransportRefusal } from './host-catalog-lease.mjs';
+import { isBeforeTransportRefusal, witnessLaunch, witnessResume } from './host-catalog-lease.mjs';
 import { MCODE_REFUSAL_REASONS } from './host-mcode-broker.mjs';
 import { MCODE_CREDENTIAL_ERRORS, readMcodeCredential } from './host-mcode-credential.mjs';
 import { MCODE_CLI_VERSION, mcodeTrustedHostDataDir } from './host-mcode-runtime.mjs';
@@ -270,7 +270,7 @@ export async function createMcodeAdapter({ featureDir, coreDir = path.join(featu
       if (!info.isDirectory() || `${info.dev}:${info.ino}` !== hostTarget.identity) throw Error('trusted-host workspace target changed');
     };
     assertTargetCurrent();
-    const pendingLaunch = Promise.resolve().then(() => createTrustedHostTransport({
+    const pendingLaunch = Promise.resolve().then(() => witnessLaunch(createTrustedHostTransport)({
       childId, projectRoot, worktree, targetMode, target, modelId, effortId, trustedHost, diagnostics,
       workspaceClaim: hostTarget.claim, assertTargetCurrent }));
     hostLaunches.add(pendingLaunch);
@@ -313,7 +313,7 @@ export async function createMcodeAdapter({ featureDir, coreDir = path.join(featu
   }
   async function connect(options, onUpdate, permissionDecision = null, onUnexpectedOutput = null, onPromptResponse = null) {
     const hostMode = options.trustedHost !== null && options.trustedHost !== undefined;
-    const launched = hostMode ? await launchTrusted(options) : await runtime.createConfinedTransport(options);
+    const launched = hostMode ? await launchTrusted(options) : await witnessLaunch(() => runtime.createConfinedTransport(options))();
     if (!hostMode && (!launched.confined || typeof launched.transport?.reap !== 'function' ||
         ['revokeBrokerRequests', 'beginPrompt', 'endPrompt'].some(key => typeof launched[key] !== 'function'))) {
       await launched.transport?.reap?.({ allowEscalated: true }); throw Error('Mcode transport is not confined');
@@ -840,7 +840,7 @@ export async function createMcodeAdapter({ featureDir, coreDir = path.join(featu
       if (targetMode === 'current-branch' && path.isAbsolute(checkoutWriterProof?.checkoutPath ?? '')) return { target: checkoutWriterProof.checkoutPath };
       if (!['read-only', 'isolated-worktree'].includes(targetMode)) throw Error('Mcode target mode is unsupported');
       return { target: '/workspace' };
-    }, createSession, resumeSession, sendMessage, setSessionEffort, cancel, shutdown, liveUsage,
+    }, createSession, resumeSession: witnessResume(resumeSession), sendMessage, setSessionEffort, cancel, shutdown, liveUsage,
     // Observed only: the host compares the two before it sends a follow-up.
     sessionRuntime: async childId => {
       const session = sessions.get(childId);

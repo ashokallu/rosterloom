@@ -4,7 +4,7 @@ import { createHash } from "node:crypto";
 import path from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
-import { beforeTransportRefusal } from './host-catalog-lease.mjs';
+import { beforeTransportRefusal, isBeforeTransportRefusal, witnessResume } from './host-catalog-lease.mjs';
 
 import { createInMemoryTransportPair } from "../../scripts/acp/in-memory-transport.mjs";
 import { beforePromptWriteRefusal } from "../../scripts/acp/core.mjs";
@@ -1079,6 +1079,16 @@ test('Codex can resume a prior sessionId without a new session/new', async () =>
     assert.equal(result.turnComplete, true);
     await assert.rejects(adapter.resumeSession({ childId: 'codex-resume-bad', sessionId: '',
       parentTaskId: 'task', targetMode: 'read-only', target: '/workspace', selection }), /prior sessionId/);
+    const staleResume = { childId: 'codex-resume-stale', sessionId: 'saved-session', parentTaskId: 'task', targetMode: 'read-only', target: '/workspace',
+      selection: { ...selection, runtimeRevision: 'f'.repeat(64) } };
+    // Refused before it asked for a transport, so the host may retry the claim.
+    await assert.rejects(adapter.resumeSession(staleResume), error => /selection, target, or runtime is stale/.test(error.message) &&
+      isBeforeTransportRefusal(error));
+    // Once an accepted resume asks for its transport, a later failure is not such a refusal.
+    await assert.rejects(witnessResume(async () => {
+      await adapter.resumeSession({ ...staleResume, selection: selection });
+      throw Error('after launch');
+    })(), error => error.message === 'after launch' && !isBeforeTransportRefusal(error));
   } finally {
     await adapter.shutdown();
     agents.forEach(agent => agent.close('test complete'));

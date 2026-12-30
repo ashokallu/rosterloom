@@ -11,7 +11,7 @@ import { createHash } from "node:crypto";
 import os from "node:os";
 import path from "node:path";
 
-import { isBeforeTransportRefusal } from "./host-catalog-lease.mjs";
+import { isBeforeTransportRefusal, witnessLaunch } from "./host-catalog-lease.mjs";
 import { isValidPiProviderId, parseHttpsAuthority, PI_API_KEY_PROVIDERS, resolveApiKeyMaterial } from "./host-pi-api-key-providers.mjs";
 import { inspectSystemPi, systemPiIdentityDigest } from "./host-pi-system.mjs";
 import { systemFileDigest } from "./host-system-runtime.mjs";
@@ -498,7 +498,7 @@ export async function launchPiTrustedHostInstance({
   }
   if (preflight?.ok !== true) throw hostRefusal("credential-or-provider-preflight-failed");
   assertTargetCurrent();
-  const launched = await createTrustedHostTransport({
+  const launched = await witnessLaunch(createTrustedHostTransport)({
     trustedHost, childId, parentTaskId, targetMode, target: root, projectRoot, worktree,
     workspaceClaim: Object.freeze({ targetMode, root }), assertTargetCurrent,
     ...(diagnostics === null ? {} : { diagnostics }),

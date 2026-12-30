@@ -4,7 +4,7 @@
 
 import { createHash, randomUUID } from "node:crypto";
 import path from "node:path";
-import { createCatalogLease, catalogSelectionRefused } from './host-catalog-lease.mjs';
+import { createCatalogLease, catalogSelectionRefused, witnessLaunch, witnessResume } from './host-catalog-lease.mjs';
 import { normalizeOpenCodeModelEfforts, openCodeEffortControl } from './host-opencode-adapter.mjs';
 import { pathToFileURL } from "node:url";
 
@@ -200,7 +200,7 @@ export async function createOpenCodeOauthReadOnlyAdapter({ featureDir,
           model.effortOptions.some((entry) => entry.id === selection.effortId))) {
       throw catalogSelectionRefused("OpenCode OAuth selected model, effort, catalog, or route changed");
     }
-    const instance = await runtime.createConfinedInstance({ ...(projectRoot === null ? {} : { projectRoot }), childId, ...(priorChildId ? { priorChildId } : {}), parentTaskId,
+    const instance = await witnessLaunch(runtime.createConfinedInstance)({ ...(projectRoot === null ? {} : { projectRoot }), childId, ...(priorChildId ? { priorChildId } : {}), parentTaskId,
       target: sandboxTarget, targetMode, worktree, modelId: selection.modelId, effortId: selection.effortId,
       ...(selection?.toolNetworkDisabled === true ? { toolNetworkDisabled: true } : {}),
       ...(diagnostics === null ? {} : { diagnostics }),
@@ -547,7 +547,7 @@ export async function createOpenCodeOauthReadOnlyAdapter({ featureDir,
   return Object.freeze({ kind: "opencode", label: "OpenCode OAuth", resumeNeedsSessionHome: true, toolNetworkIsolation: true,
     readOnlyRole: route,
     readinessCheck, discoverModelOptions, resolveTarget,
-    createSession, resumeSession, sendMessage, cancel, shutdown,
+    createSession, resumeSession: witnessResume(resumeSession), sendMessage, cancel, shutdown,
     // Observed only: the host compares the two before it sends a follow-up.
     sessionRuntime: async childId => {
       const session = sessions.get(childId);

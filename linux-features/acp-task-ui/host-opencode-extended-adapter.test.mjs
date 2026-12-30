@@ -429,6 +429,9 @@ test("one OpenCode extended host catalog dispatches old and OAuth models exactly
         catalogRevision: ready.catalogRevision } };
     await assert.rejects(() => adapter.createSession(invalid),
       /selected model\/effort or combined catalog changed/);
+    const { isBeforeTransportRefusal } = await import(pathToFileURL(path.join(stage, "host-catalog-lease.mjs")).href);
+    await assert.rejects(() => adapter.resumeSession({ ...invalid, sessionId: "saved-session" }), error =>
+      /selected model\/effort or combined catalog changed/.test(error.message) && isBeforeTransportRefusal(error));
     for (const model of ready.modelOptions) {
       const childId = `provider-free-${model.id.replaceAll("/", "-")}`;
       const opened = await adapter.createSession({ childId,

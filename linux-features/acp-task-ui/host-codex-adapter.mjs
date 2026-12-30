@@ -2,7 +2,7 @@
 // remain separate host decisions; this module's presence alone admits neither.
 import { createSessionEffortSetter } from "./host-agent-config.mjs";
 import { validAcpMemoryToolArgs } from './host-memory-access.mjs';
-import { isBeforeTransportRefusal, isCodexSessionInUse, markCodexResumeScope } from './host-catalog-lease.mjs';
+import { isBeforeTransportRefusal, isCodexSessionInUse, markCodexResumeScope, witnessLaunch, witnessResume } from './host-catalog-lease.mjs';
 import { createHash, randomUUID } from "node:crypto";
 import { lstatSync, realpathSync, statSync } from "node:fs";
 import { homedir } from "node:os";
@@ -264,9 +264,9 @@ export async function createCodexReadOnlyAdapter({ featureDir, coreDir = path.jo
   async function launchOwnedTransport(options = undefined, trustedHost = null, profileHome = null) {
     if (trustedHost !== null && typeof createTrustedHostTransport !== "function")
       throw new Error("Codex ACP trusted-host transport is unavailable");
-    const pending = Promise.resolve().then(() => trustedHost === null
+    const pending = Promise.resolve().then(witnessLaunch(() => trustedHost === null
       ? createConfinedTransport(options)
-      : createTrustedHostTransport({ ...options, trustedHost }));
+      : createTrustedHostTransport({ ...options, trustedHost })));
     pendingLaunches.add(pending);
     let launched;
     try { launched = await pending; }
@@ -1287,7 +1287,7 @@ export async function createCodexReadOnlyAdapter({ featureDir, coreDir = path.jo
       ? ["read-only", "isolated-worktree", "current-branch"] : [],
     preparedInputs: true,
     readOnlyRole: runtimeRole, readinessCheck, discoverModelOptions, resolveTarget,
-    createSession, resumeSession, forkSession, listNativeSessions, sendMessage, retainedCompactAvailable, setSessionEffort, turnControls, steerMessage, cancelTurn, cancel, shutdown,
+    createSession, resumeSession: witnessResume(resumeSession), forkSession, listNativeSessions, sendMessage, retainedCompactAvailable, setSessionEffort, turnControls, steerMessage, cancelTurn, cancel, shutdown,
     // Observed only: the host compares the two before it sends a follow-up.
     sessionRuntime: async childId => {
       const session = sessions.get(childId);

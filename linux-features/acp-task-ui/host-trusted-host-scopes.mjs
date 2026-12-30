@@ -68,6 +68,20 @@ export function trustedHostScopeProvesHistoricalResumeDrain(proof, childId, atte
   return priorBindingClosedBeforeClaim === true || sameBoot === false;
 }
 
+// Whether a child's drained scope record is still the saved connection's, with
+// no trace of this resume attempt. That alone does not prove the attempt never
+// launched: a host without a scope manager launches without a scope record.
+// The caller must also hold positive no-launch evidence. Returns the digest
+// that retires such an attempt, or null.
+export function trustedHostUnlaunchedResumeDigest(proof, childId, attemptId, binding) {
+  const digest = trustedHostBindingDigest(binding);
+  if (digest === null || !ID.test(attemptId ?? '') || !isTrustedHostScopeReceipt(proof) ||
+      proof.childId !== childId || proof.scopeEmpty !== true || proof.bindingDigest !== digest ||
+      proof.resumeAttemptId === attemptId) return null;
+  return createHash('sha256').update(JSON.stringify(['unlaunched-resume', childId, attemptId, digest,
+    proof.unit, proof.bootId, proof.invocationId, proof.controlGroup])).digest('hex');
+}
+
 function statFields(text) {
   const close = text.lastIndexOf(')');
   const fields = close < 0 ? [] : text.slice(close + 1).trim().split(/\s+/u);

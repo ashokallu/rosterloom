@@ -6,7 +6,7 @@ import { realpathSync, statSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
-import { isBeforeTransportRefusal } from './host-catalog-lease.mjs';
+import { isBeforeTransportRefusal, witnessLaunch, witnessResume } from './host-catalog-lease.mjs';
 import { isQwenEffortId } from './host-qwen-broker.mjs';
 import { qwenProjectToolPermission } from './host-qwen-native.mjs';
 import { QWEN_CLI_VERSION } from './host-qwen-runtime.mjs';
@@ -181,7 +181,7 @@ export async function createQwenAdapter({ featureDir, coreDir = path.join(featur
       if (!info.isDirectory() || `${info.dev}:${info.ino}` !== hostTarget.identity) throw Error('trusted-host workspace target changed');
     };
     assertTargetCurrent();
-    const pendingLaunch = Promise.resolve().then(() => createTrustedHostTransport({
+    const pendingLaunch = Promise.resolve().then(() => witnessLaunch(createTrustedHostTransport)({
       childId, projectRoot, worktree, targetMode, target, modelId, effortId, trustedHost, diagnostics,
       workspaceClaim: hostTarget.claim, assertTargetCurrent }));
     hostLaunches.add(pendingLaunch);
@@ -217,7 +217,7 @@ export async function createQwenAdapter({ featureDir, coreDir = path.join(featur
     let launched;
     if (options.trustedHost) launched = await launchTrusted(options);
     else {
-      launched = await runtime.createConfinedTransport(options);
+      launched = await witnessLaunch(() => runtime.createConfinedTransport(options))();
       if (!launched.confined || typeof launched.transport?.reap !== 'function' ||
           ['revokeBrokerRequests', 'beginPrompt', 'endPrompt'].some(key => typeof launched[key] !== 'function')) {
         await launched.transport?.reap?.({ allowEscalated: true }); throw Error('Qwen transport is not confined');
@@ -705,7 +705,7 @@ export async function createQwenAdapter({ featureDir, coreDir = path.join(featur
       if (targetMode === 'current-branch' && path.isAbsolute(checkoutWriterProof?.checkoutPath ?? '')) return { target: checkoutWriterProof.checkoutPath };
       if (!['read-only', 'isolated-worktree'].includes(targetMode)) throw Error('Qwen target mode is unsupported');
       return { target: '/workspace' };
-    }, createSession, resumeSession, sendMessage, cancel, shutdown, liveUsage,
+    }, createSession, resumeSession: witnessResume(resumeSession), sendMessage, cancel, shutdown, liveUsage,
     // The comparison a trusted launch repeats, offered before the host reserves
     // an intent, a child or a session.
     ...(trustedHostCapable && verifiesApproval ? { verifyTrustedHostBinding: ({ runtimeDigest, agentConfig } = {}) =>

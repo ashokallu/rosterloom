@@ -10,7 +10,7 @@ import {
   mimoModelOptions,
   mimoCancellationComplete,
 } from "./host-mimo-contract.mjs";
-import { isBeforeTransportRefusal } from "./host-catalog-lease.mjs";
+import { isBeforeTransportRefusal, witnessLaunch, witnessResume } from "./host-catalog-lease.mjs";
 import { assertMimoNativeSelection } from "./host-mimo-native.mjs";
 
 const TRUSTED_HOST_ACCESS_MODE = "trusted-full-host";
@@ -78,7 +78,7 @@ export async function createMimoAdapter({
     return value;
   }
   async function connect(options, onUpdate, onUnexpectedOutput = null, onPromptResponse = null) {
-    const launched = await runtime.createConfinedTransport(options);
+    const launched = await witnessLaunch(() => runtime.createConfinedTransport(options))();
     if (!launched.confined || typeof launched.transport?.reap !== "function")
       throw Error("MIMO_TRANSPORT_UNCONFINED");
     const session = await attach(launched, options, onUpdate, onUnexpectedOutput, onPromptResponse);
@@ -92,7 +92,7 @@ export async function createMimoAdapter({
     const hostSession = await runtime.prepareTrustedHostSession({ childId, modelId, effortId });
     let launched;
     try {
-      const launch = Promise.resolve().then(() => createTrustedHostTransport({
+      const launch = Promise.resolve().then(() => witnessLaunch(createTrustedHostTransport)({
         childId, parentTaskId, targetMode, target, worktree, projectRoot, diagnostics, modelId, effortId,
         workspaceClaim: { targetMode, root: hostCwd }, assertTargetCurrent, trustedHost,
       }));
@@ -753,7 +753,7 @@ export async function createMimoAdapter({
       return { target: "/workspace" };
     },
     createSession,
-    resumeSession,
+    resumeSession: witnessResume(resumeSession),
     sendMessage,
     // Observed only: the host compares the two before it sends a follow-up.
     sessionRuntime: async childId => {

@@ -11,6 +11,7 @@ import { createInMemoryTransportPair } from "../../scripts/acp/in-memory-transpo
 import { ScriptedAgent } from "../../scripts/acp/lab/scripted-agent.mjs";
 import * as museAdapters from "./host-muse-adapter.mjs";
 import { createAcpChildTaskHost, sanitizeAgentSignals } from "./host-child-task-service.mjs";
+import { isBeforeTransportRefusal, witnessResume } from './host-catalog-lease.mjs';
 import { createChildTaskStore } from "./child-task-store.mjs";
 import { createChildTaskStore as createChildTaskStoreV2 } from "./child-task-store-v2.mjs";
 import { assertBindingPersists } from "./child-task-binding.fixture.mjs";
@@ -815,6 +816,16 @@ test('Muse can resume a prior sessionId without a new session/new', async () => 
     assert.equal(resumed.resumedFromSessionId, first.sessionId);
     await assert.rejects(adapter.resumeSession({ childId: 'muse-resume-bad', sessionId: '',
       targetMode: 'read-only', target: '/workspace', selection }), /prior sessionId/);
+    const staleResume = { childId: 'muse-resume-stale', sessionId: 'saved-session', targetMode: 'read-only', target: '/workspace',
+      selection: { ...selection, runtimeRevision: 'f'.repeat(64) } };
+    // Refused before it asked for a transport, so the host may retry the claim.
+    await assert.rejects(adapter.resumeSession(staleResume), error => /owner selection, or catalog changed/.test(error.message) &&
+      isBeforeTransportRefusal(error));
+    // Once an accepted resume asks for its transport, a later failure is not such a refusal.
+    await assert.rejects(witnessResume(async () => {
+      await adapter.resumeSession({ ...staleResume, selection: selection });
+      throw Error('after launch');
+    })(), error => error.message === 'after launch' && !isBeforeTransportRefusal(error));
   } finally { assert.equal((await adapter.shutdown()).confirmedEmpty, true); }
 });
 

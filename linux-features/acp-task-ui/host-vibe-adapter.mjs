@@ -14,7 +14,7 @@ import { assertVibeSessionSelection, configureVibeSession, observeVibeSessionAcc
   vibePermissionPolicy } from './host-vibe-acp-session.mjs';
 import { VIBE_READ_ONLY_TARGET, VIBE_TRUSTED_TARGET_MODES } from './host-vibe-trusted.mjs';
 import { vibeCredentialAccountBinding } from './host-vibe-credential.mjs';
-import { beforeTransportRefusal, isBeforeTransportRefusal } from './host-catalog-lease.mjs';
+import { beforeTransportRefusal, isBeforeTransportRefusal, witnessLaunch, witnessResume } from './host-catalog-lease.mjs';
 import { VIBE_SPEED_METHOD, summarizeRequestRates } from './host-usage-tokens.mjs';
 
 const HASH = /^[a-f0-9]{64}$/u;
@@ -224,7 +224,7 @@ export async function createVibeAdapter({ featureDir, coreDir = path.join(featur
     if (closing) throw Error('VIBE_ADAPTER_CLOSING');
     const pending = Promise.resolve().then(() => {
       if (closing) throw Error('VIBE_ADAPTER_CLOSING');
-      return runtime.createConfinedTransport(options);
+      return witnessLaunch(() => runtime.createConfinedTransport(options))();
     });
     pendingLaunches.add(pending);
     let launched;
@@ -688,7 +688,7 @@ export async function createVibeAdapter({ featureDir, coreDir = path.join(featur
     if (closing) throw Error('VIBE_ADAPTER_CLOSING');
     const pending = Promise.resolve().then(() => {
       if (closing) throw Error('VIBE_ADAPTER_CLOSING');
-      return trustedRuntime.createTrustedTransport(options);
+      return witnessLaunch(() => trustedRuntime.createTrustedTransport(options))();
     });
     pendingLaunches.add(pending);
     let launched;
@@ -871,7 +871,7 @@ export async function createVibeAdapter({ featureDir, coreDir = path.join(featur
     readOnlyRole: { roleId: READ_ROLE }, worktreeRole: { roleId: 'vibe-worktree-contributor' },
     readinessCheck, discoverModelOptions,
     trustedHost: trustedCapable, trustedHostTargetModes: trustedCapable ? VIBE_TRUSTED_TARGET_MODES : Object.freeze([]),
-    resolveTarget, createSession, resumeSession, sendMessage, cancel, shutdown,
+    resolveTarget, createSession, resumeSession: witnessResume(resumeSession), sendMessage, cancel, shutdown,
     // Observed only: the host compares the two before it sends a follow-up.
     sessionRuntime: async childId => {
       const session = sessions.get(childId);

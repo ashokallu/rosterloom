@@ -23,6 +23,7 @@ import { createAgyReadOnlyAdapter, canAgySessionSidecarRelocate, createAgySessio
 import { AGY_ROLE_ID, agyCredentialHome } from './host-agy-runtime.mjs';
 import { createIsolatedWorktree } from './host-isolated-worktree.mjs';
 import { RECONCILIATION_PROGRESS } from './host-reconciliation-progress.mjs';
+import { beforeTransportRefusal } from './host-catalog-lease.mjs';
 import { isSettledRetainedProviderFailure, storedClaudeUsageLimitNotice } from './host-recovery-policy.mjs';
 
 const { coreIngress, mcpIngress, observeMcpSource } = createRequire(import.meta.url)('./host-native-origin.js');
@@ -1880,6 +1881,8 @@ async function setupIsolatedWriterSessionFixture(t, {
   effortCalls = null,
   storeFactory = createChildTaskStore,
   wrapScopes = scopes => scopes,
+  verifySessionAdmission, onResumeSession, onUnscopedResume,
+  confirmCancel = false,
 } = {}) {
   const root = await realpath(await mkdtemp(path.join(os.tmpdir(), 'acp-audit-recovery-')));
   let shutdownFixture = async () => {};
@@ -1988,6 +1991,7 @@ async function setupIsolatedWriterSessionFixture(t, {
       return { outcome: 'confirmed', sessionId, jobId, observedEffortId: nextEffort };
     } } : {}),
     resumeReconstructedWorkspace: true,
+    ...(verifySessionAdmission ? { verifySessionAdmission } : {}),
     ...(steering ? {
       steering: true,
       turnControls: () => ({ steer: true }),
@@ -2021,8 +2025,10 @@ async function setupIsolatedWriterSessionFixture(t, {
       };
     },
     resumeSession: async options => {
+      await verifySessionAdmission?.(options);
+      await onResumeSession?.(options);
       resumes++;
-      const launchScopes = deferFirstResumeDrain && resumes === 1
+      const launchScopes = onUnscopedResume?.enabled ? null : deferFirstResumeDrain && resumes === 1
         ? { ...scopes, drain: async () => null } : scopes;
       calls.push({ childId: options.childId, sessionId: options.sessionId, target: options.target, text: null });
       const started = await createTrustedHostTransportForSelection({
@@ -2034,6 +2040,7 @@ async function setupIsolatedWriterSessionFixture(t, {
       assert.equal(started.ok, true, started.reason);
       transports.set(options.childId, started.transport);
       if (resumeBehavior) await resumeBehavior(started.transport);
+      if (onUnscopedResume?.enabled) await onUnscopedResume.launched(started.transport);
       if (wireProgram) outputs.set(options.childId, options.onOutputChunk);
       const connectionId = `conn-${++starts}`;
       const job = wireProgram ? await bindWire(started.transport, options, connectionId) : null;
@@ -2069,8 +2076,9 @@ async function setupIsolatedWriterSessionFixture(t, {
     cancel: async ({ childId, jobId }) => {
       const transport = transports.get(childId);
       transport?.close();
-      await transport?.reap();
-      return { cancelled: false, reconciled: false, jobId, descendants: [] };
+      const cleanup = await transport?.reap();
+      const confirmed = confirmCancel && cleanup?.status === 'CONFIRMED_EMPTY';
+      return { cancelled: confirmed, reconciled: confirmed, jobId, descendants: [] };
     },
     shutdown: async () => {
       for (const transport of transports.values()) { transport.close(); await transport.reap(); }
@@ -2880,6 +2888,205 @@ test('queued follow-up drained while reconciliation-required gets not-dispatched
   assert.equal(f.stats().resumes, 1);
   assert.equal(f.stats().prompts, 1);
 });
+
+for (const [targetMode, next] of [['isolated-worktree', 'resume'], ['current-branch', 'resume'],
+  ['isolated-worktree', 'replacement'], ['current-branch', 'replacement'], ['isolated-worktree', 'changed checkout']]) {
+  test(`a closed AGY ${targetMode} writer keeps its write scope for ${next} after a refused resume`, async t => {
+    let refuse = false;
+    const f = await setupIsolatedWriterSessionFixture(t, { targetMode, confirmCancel: true,
+      verifySessionAdmission: async () => {
+        if (refuse) throw Error('Antigravity selection, target, or runtime is stale (runtime-unavailable)');
+      } });
+    const writer = { agent_kind: 'agy', model_id: 'gemini-pro-orchestrator-neon', effort_id: 'high',
+      target_mode: targetMode, council_role: 'workhorse', phase_id: 'implement', source_revision: f.initialHead,
+      write_scope: { prefixes: ['src'] } };
+    await f.commitTurn('turn-1');
+    const started = await f.callChatAcp('turn-1', 'call-1', { ...writer, purpose_label: 'Closed writer',
+      intent_id: 'intent_closed_writer', message: 'Do the work' });
+    assert.equal(started.raw.success, true, started.raw.contentItems[0].text);
+    const childId = started.json.childId;
+    const closed = await f.getHost().cancel({ conversationId: f.taskId, childId });
+    assert.equal(closed.ok, true, closed.error);
+    const before = (await f.store.read({ childId })).child;
+
+    refuse = true;
+    for (const attempt of [1, 2]) {
+      await f.commitTurn(`turn-refused-${attempt}`);
+      const refused = await f.callChatAcp(`turn-refused-${attempt}`, `call-refused-${attempt}`,
+        { resume_child_id: childId, message: '' });
+      assert.equal(refused.raw.success, false);
+      assert.equal(refused.json.code, 'resume_admission_refused', refused.raw.contentItems[0].text);
+      assert.equal(refused.json.delivery, 'not-dispatched');
+      assert.match(refused.json.error, /runtime-unavailable/);
+      const after = (await f.store.read({ childId })).child;
+      assert.equal(after.status, before.status);
+      assert.notEqual(after.resumeState?.phase, 'starting');
+      assert.equal(after.recoveryFence, undefined);
+    }
+    assert.equal(f.stats().resumes, 0, 'a refused admission never reaches the launch');
+
+    refuse = false;
+    if (next === 'changed checkout') await writeFile(path.join(before.worktree.path, 'src/index.js'), 'export const late = true;\n');
+    await f.commitTurn('turn-next');
+    const continued = await f.callChatAcp('turn-next', 'call-next', next === 'resume'
+      ? { resume_child_id: childId, message: '' }
+      : { ...writer, reopen_child_id: childId, intent_id: 'intent_replacement', message: 'Go on' });
+    if (next === 'changed checkout') {
+      assert.equal(continued.raw.success, false, 'an edit after the recorded release still needs reconciliation');
+      assert.equal(continued.json.delivery, 'not-dispatched');
+      assert.equal(f.stats().prompts, 1);
+      return;
+    }
+    assert.equal(continued.raw.success, true, continued.raw.contentItems[0].text);
+    assert.equal(continued.json.childId === childId, next === 'resume');
+    assert.equal(f.stats().resumes, next === 'resume' ? 1 : 0);
+    assert.equal(f.stats().prompts, next === 'resume' ? 1 : 2);
+  });
+}
+
+// A resume that carried a prompt and was refused as stale, after the runtime was
+// upgraded. `early` is refused by the admission check; `held` is the record an
+// older host left behind, refused only after it marked possible contact.
+// `unscoped` is a real launch by another host instance that has no scope manager.
+async function refusedPromptResume(t, targetMode, refusal, { message = 'Go on', branded = false, otherHost = false } = {}) {
+  let refuse = null;
+  const unscoped = { enabled: false, launched: null };
+  const stale = async options => { if (refuse) await refuse(options); };
+  const f = await setupIsolatedWriterSessionFixture(t, { targetMode, confirmCancel: true, onUnscopedResume: unscoped,
+    ...(refusal === 'early' ? { verifySessionAdmission: stale } : { onResumeSession: stale }) });
+  const writer = { agent_kind: 'agy', model_id: 'gemini-pro-orchestrator-neon', effort_id: 'high',
+    target_mode: targetMode, council_role: 'workhorse', phase_id: 'implement', source_revision: f.initialHead,
+    write_scope: { prefixes: ['src'] } };
+  await f.commitTurn('turn-1');
+  const started = await f.callChatAcp('turn-1', 'call-1', { ...writer, purpose_label: 'Closed writer',
+    intent_id: 'intent_closed_writer', message: 'Do the work' });
+  const childId = started.json.childId;
+  await f.getHost().cancel({ conversationId: f.taskId, childId });
+  f.agentConfig.runtimeRevision = 'c'.repeat(64);
+  if (otherHost) await f.recreateHost();
+  if (refusal === 'unscoped') {
+    unscoped.enabled = true;
+    unscoped.launched = async transport => { unscoped.transport = transport; throw Error('session/resume failed'); };
+  } else refuse = async options => {
+    if (refusal === 'prepared')
+      await f.scopes.prepare(childId, { resumeAttemptId: options.trustedHost.resumeAttemptId });
+    const stale = Error('Antigravity selection, target, or runtime is stale');
+    throw branded ? beforeTransportRefusal(stale) : stale;
+  };
+  await f.commitTurn('turn-2');
+  const refused = await f.callChatAcp('turn-2', 'call-2', message === '' ? { resume_child_id: childId, message }
+    : { ...writer, resume_child_id: childId, intent_id: 'intent_refused_resume', message });
+  refuse = null;
+  unscoped.enabled = false;
+  assert.equal(refused.raw.success, false);
+  assert.equal(f.stats().prompts, 1);
+  const child = async () => (await f.store.read({ childId })).child;
+  return { f, writer, childId, refused, child, unscoped };
+}
+
+for (const targetMode of ['isolated-worktree', 'current-branch']) for (const refusal of ['early', 'held']) {
+  for (const next of ['resume', 'replacement']) {
+    test(`an AGY ${targetMode} prompt refused ${refusal} across an upgrade allows ${next}`, async t => {
+      const { f, writer, childId, refused, child } = await refusedPromptResume(t, targetMode, refusal);
+      if (refusal === 'early') {
+        assert.equal(refused.json.code, 'resume_admission_refused');
+        assert.equal(refused.json.delivery, 'not-dispatched');
+        assert.equal((await child()).status, 'cancelled');
+      } else {
+        const held = await child();
+        assert.equal(held.status, 'reconciliation-required');
+        assert.equal(held.resumeState.contactPossible, true);
+        assert.equal(held.resumeState.promptFree, false);
+        // The fix is installed by a restart, so the claim is recovered by a new host.
+        await f.recreateHost();
+        if (next === 'resume') {
+          await f.commitTurn('turn-3');
+          const recovered = await f.callChatAcp('turn-3', 'call-3', { resume_child_id: childId, message: '' });
+          assert.equal(recovered.json.code, 'resume_recovered_retry');
+        } else {
+          const closed = await f.getHost().closeFailedTurn({ conversationId: f.taskId, childId });
+          assert.equal(closed.ok, true);
+        }
+        assert.equal((await child()).status, 'failed');
+      }
+      assert.equal((await child()).activity.at(-1).prelaunchInterrupted, true);
+      await f.commitTurn('turn-4');
+      const result = await f.callChatAcp('turn-4', 'call-4', next === 'resume'
+        ? { resume_child_id: childId, message: '' }
+        : { ...writer, reopen_child_id: childId, intent_id: 'intent_replacement', message: 'New work' });
+      assert.equal(result.raw.success, true);
+      // Only the new replacement prompt is sent; the refused one never is.
+      assert.equal(f.stats().prompts, next === 'resume' ? 1 : 2);
+      assert.equal(f.stats().resumes, next === 'resume' ? 1 : 0);
+      if (next === 'resume') assert.equal((await child()).runtimeRevision, 'c'.repeat(64));
+    });
+  }
+}
+
+// The scope record of these claims looks exactly like the one of a resume that
+// never launched. Only positive no-launch evidence may tell them apart.
+async function assertClaimStaysHeld({ f, childId, child }) {
+  const before = await child();
+  const scope = await f.scopes.inspectState(childId, before.binding);
+  assert.equal(scope.state, 'drained');
+  assert.equal(scope.bindingMatches, true);
+  assert.notEqual(scope.resumeAttemptId, before.resumeState.attemptId);
+  const view = await f.getHost().read({ conversationId: f.taskId, childId, resumePreflight: true });
+  assert.equal(view.json.child.recoveryDecision.actions.resume.allowed, false);
+  assert.equal(view.json.child.recoveryDecision.actions.closeForReplacement.allowed, false);
+  await f.commitTurn('turn-3');
+  const resumed = await f.callChatAcp('turn-3', 'call-3', { resume_child_id: childId, message: '' });
+  assert.equal(resumed.json.code, 'resume_reconciliation_required');
+  assert.equal((await f.getHost().closeFailedTurn({ conversationId: f.taskId, childId })).ok, false);
+  const held = await child();
+  assert.equal(held.status, 'reconciliation-required');
+  assert.equal(held.resumeState.attemptId, before.resumeState.attemptId);
+}
+
+for (const targetMode of ['isolated-worktree', 'current-branch']) {
+  test(`an AGY ${targetMode} resume launched without a scope manager stays held`, async t => {
+    const held = await refusedPromptResume(t, targetMode, 'unscoped', { otherHost: true });
+    // The agent process really started. After a restart no live registry entry
+    // or process reveals that, so only the missing evidence keeps the claim.
+    process.kill(held.unscoped.transport.identity.pid, 0);
+    await held.f.recreateHost();
+    await assertClaimStaysHeld(held);
+  });
+  test(`an AGY ${targetMode} no-prompt resume refused before transport reopens from its receipt`, async t => {
+    const { f, childId, child } = await refusedPromptResume(t, targetMode, 'held',
+      { message: '', branded: true, otherHost: true });
+    assert.equal((await child()).status, 'reconciliation-required');
+    await f.recreateHost();
+    const view = await f.getHost().read({ conversationId: f.taskId, childId, resumePreflight: true });
+    assert.equal(view.json.child.recoveryDecision.actions.resume.allowed, true);
+    await f.commitTurn('turn-3');
+    const recovered = await f.callChatAcp('turn-3', 'call-3', { resume_child_id: childId, message: '' });
+    assert.equal(recovered.json.code, 'resume_recovered_retry');
+    await f.commitTurn('turn-4');
+    const resumed = await f.callChatAcp('turn-4', 'call-4', { resume_child_id: childId, message: '' });
+    assert.equal(resumed.raw.success, true);
+    assert.equal(f.stats().prompts, 1);
+  });
+}
+
+test('an AGY no-prompt resume without a no-launch receipt stays held', async t => {
+  await assertClaimStaysHeld(await refusedPromptResume(t, 'isolated-worktree', 'held', { message: '' }));
+});
+
+for (const targetMode of ['isolated-worktree', 'current-branch']) {
+  test(`an AGY ${targetMode} resume that reached launch preparation stays held`, async t => {
+    const { f, childId, child } = await refusedPromptResume(t, targetMode, 'prepared');
+    await f.commitTurn('turn-3');
+    const resumed = await f.callChatAcp('turn-3', 'call-3', { resume_child_id: childId, message: '' });
+    assert.equal(resumed.raw.success, false);
+    assert.equal(resumed.json.code, 'resume_reconciliation_required');
+    const held = await child();
+    assert.equal(held.status, 'reconciliation-required');
+    assert.equal(held.activity.some(entry => entry.prelaunchInterrupted === true), false);
+    assert.equal(f.stats().prompts, 1);
+    assert.equal(f.stats().resumes, 0);
+  });
+}
 
 for (const mode of ['positive-proven-not-dispatched', 'negative-contact-possible', 'negative-adapter-invoked', 'negative-missing-intent']) {
   test(`UPDATE_BOUND_EXCEEDED with retained queue row handles ${mode} (#21)`, async t => {

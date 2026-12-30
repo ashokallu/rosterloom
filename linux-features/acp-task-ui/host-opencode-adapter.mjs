@@ -6,7 +6,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { realpathSync, statSync } from "node:fs";
 import { lstat, realpath, stat } from "node:fs/promises";
 import path from "node:path";
-import { createCatalogLease, catalogSelectionRefused, isBeforeTransportRefusal, markDrainedResumeRefusal } from './host-catalog-lease.mjs';
+import { createCatalogLease, catalogSelectionRefused, isBeforeTransportRefusal, markDrainedResumeRefusal, witnessLaunch, witnessResume } from './host-catalog-lease.mjs';
 import { fileURLToPath, pathToFileURL } from "node:url";
 
 // The tested OpenCode CLI this read-only route was verified against. The
@@ -581,7 +581,7 @@ export async function createOpenCodeReadOnlyAdapter(options = {}) {
         const checked = await verifyHarnessView({ targetRoot: hostTarget.root, guestRoot: null, ...preparedInputs });
         if (!checked.ok) throw Error('OpenCode trusted-host prepared inputs changed');
       }
-      const launched = await options.createTrustedHostTransport({ trustedHost, childId, projectRoot, worktree,
+      const launched = await witnessLaunch(options.createTrustedHostTransport)({ trustedHost, childId, projectRoot, worktree,
         workspaceClaim: hostTarget.claim, assertTargetCurrent, diagnostics });
       if (typeof launched?.transport?.reap === 'function') unconfirmedHostChildren.add(childId);
       if (launched?.ok !== true || launched.confined === true || launched.hostAccess?.runHostCommands !== true ||
@@ -619,10 +619,10 @@ export async function createOpenCodeReadOnlyAdapter(options = {}) {
           throw error;
         }
       }
-    } else instance = writing ? await options.createConfinedWriter({ childId, ...(priorChildId ? { priorChildId } : {}), target, worktree, targetMode, projectRoot, diagnostics,
+    } else instance = writing ? await witnessLaunch(options.createConfinedWriter)({ childId, ...(priorChildId ? { priorChildId } : {}), target, worktree, targetMode, projectRoot, diagnostics,
       ...(selection.toolNetworkDisabled === true ? { toolNetworkDisabled: true } : {}),
       ...(currentCheckout ? { checkoutWriterProof, verifyCurrentCheckout } : {}),
-      modelId: selection.modelId, effortId: selection.effortId }) : await createConfinedInstance({ ...(projectRoot === null ? {} : { projectRoot }), childId, ...(priorChildId ? { priorChildId } : {}), parentTaskId, target, modelId: selection.modelId, ...(selection.toolNetworkDisabled === true ? { toolNetworkDisabled: true } : {}),
+      modelId: selection.modelId, effortId: selection.effortId }) : await witnessLaunch(createConfinedInstance)({ ...(projectRoot === null ? {} : { projectRoot }), childId, ...(priorChildId ? { priorChildId } : {}), parentTaskId, target, modelId: selection.modelId, ...(selection.toolNetworkDisabled === true ? { toolNetworkDisabled: true } : {}),
       ...(diagnostics === null ? {} : { diagnostics }) });
     if ((!hostMode && typeof instance?.attestContainment !== "function") || typeof instance?.cleanup !== "function" ||
         !instance?.transport || typeof instance.version !== "string" || !instance.version) {
@@ -1032,7 +1032,7 @@ export async function createOpenCodeReadOnlyAdapter(options = {}) {
   }
   return Object.freeze({ kind: "opencode", label: "OpenCode", resumeNeedsSessionHome: true, toolNetworkIsolation: true,
     trustedHost: hostCapable, trustedHostTargetModes: hostCapable ? HOST_TARGET_MODES : [], readOnlyRole: role, observeTools,
-    readinessCheck, discoverModelOptions, resolveTarget, createSession, resumeSession, sendMessage, cancel, shutdown,
+    readinessCheck, discoverModelOptions, resolveTarget, createSession, resumeSession: witnessResume(resumeSession), sendMessage, cancel, shutdown,
     // Observed only: the host compares the two before it sends a follow-up.
     sessionRuntime: async childId => {
       const session = sessions.get(childId);
@@ -1589,7 +1589,7 @@ export async function createOpenCodeMultiReadOnlyAdapter({ featureDir, routes, c
   return Object.freeze({ kind: "opencode", label: "OpenCode", resumeNeedsSessionHome: true, toolNetworkIsolation: true,
     trustedHost: hostCapable, trustedHostTargetModes: hostCapable ? HOST_TARGET_MODES : [], readOnlyRole, readinessCheck, discoverModelOptions, providerOptions,
     resolveTarget: async (request) => byModel.get(exact[0].modelId).resolveTarget(request),
-    createSession, resumeSession, sendMessage, cancel, shutdown,
+    createSession, resumeSession: witnessResume(resumeSession), sendMessage, cancel, shutdown,
     sessionRuntime: async childId => byChild.has(childId) ? byChild.get(childId).sessionRuntime(childId) : null,
     hasLiveChild: childId => byChild.has(childId) });
 }

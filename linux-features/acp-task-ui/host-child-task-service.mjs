@@ -42,7 +42,7 @@ import { PROJECT_FOLDER_SCHEMA, assertProjectFolderMatchesGrant, assertProjectFo
   resolveProjectFolderBinding, verifyProjectFolderForLaunchBinding } from './host-project-folder-launch.mjs';
 import { isTrustedHostScopeReceipt, trustedHostBindingDigest, trustedHostUnboundScopeDigest,
   trustedHostScopeProvesBinding, trustedHostScopeProvesResumeDrain,
-  trustedHostScopeProvesHistoricalResumeDrain, createConfinedLaunchBootStore } from './host-trusted-host-scopes.mjs';
+  trustedHostScopeProvesHistoricalResumeDrain, trustedHostUnlaunchedResumeDigest, createConfinedLaunchBootStore } from './host-trusted-host-scopes.mjs';
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { promisify } from "node:util";
 import { createIsolatedWorktree, removeCreatedIsolatedWorktree,
@@ -2005,6 +2005,10 @@ function normalizeAdapter(descriptor) {
     // Optional pre-session comparison of an approved trusted-host binding with
     // the runtime a launch would use now. It observes only.
     verifyTrustedHostBinding: typeof descriptor.verifyTrustedHostBinding === "function" ? descriptor.verifyTrustedHostBinding : null,
+    // Optional check of a resume's selection, target and runtime. It must not
+    // start a transport or contact the provider, so its refusal is always safe
+    // to retry. The adapter repeats the check when it opens the session.
+    verifySessionAdmission: typeof descriptor.verifySessionAdmission === "function" ? descriptor.verifySessionAdmission : null,
     resumeNeedsSessionHome: descriptor.resumeNeedsSessionHome === true,
     resumeUnsupported: descriptor.resumeUnsupported === true,
     resumeReconstructedWorkspace: descriptor.resumeReconstructedWorkspace === true,
@@ -3568,6 +3572,15 @@ export function createAcpChildTaskHost(options = {}) {
   function selectionSurvivesCatalog(adapter, config, readiness) {
     return selectedModelUnchanged(adapter, config, readiness) ||
       (adapter.kind === "opencode" && openCodeCatalogLease().permits(config, readiness));
+  }
+  // The catalog rule a new Codex launch applies. It adopts current metadata for
+  // the exact offered choice, so a changed row is no mismatch unless the adapter
+  // hides its route from that row or, like OpenCode, has its own catalog rule.
+  // Refresh models and Send share this rule. A changed runtime has its own rules.
+  function codexLaunchFollowsCatalog(adapter, config, readiness, runtimeChanged) {
+    return runtimeChanged || readiness.catalogRevision === config.catalogRevision ||
+      (adapter.kind !== "opencode" && !HIDDEN_ROUTE_KINDS.has(adapter.kind)) ||
+      selectionSurvivesCatalog(adapter, config, readiness);
   }
   // Reuse the five-hour host-verified catalog at prepare/commit instead of
   // making Send repeat slow discovery. Write signatures are checked separately
@@ -15871,6 +15884,52 @@ export function createAcpChildTaskHost(options = {}) {
   // A new exact reopen can resolve an unknown provider outcome. First retire
   // the local claim using either a sealed refusal or an attempt-bound drain
   // that also proves the saved connection and writer generation are stopped.
+  // An unchanged scope record alone is not proof, because a host without a scope
+  // manager launches without one. Require either the journaled receipt of a
+  // refusal the adapter branded before any transport, or that the host instance
+  // of this attempt is the one that ran the saved, scope-bound connection: its
+  // scope manager is fixed for its lifetime and records every later launch.
+  // The exact scope receipt still decides under its lock.
+  // A confined child has no scope record, so only the receipt and the proof that
+  // its transport is empty, both from the journal, count for it.
+  async function resumeNeverLaunched(child, state) {
+    const confined = child.accessMode !== 'trusted-full-host';
+    if (confined ? child.resumeState?.phase !== 'starting' || child.resumeState.automaticBoundResume === true
+      : !resumeScopeUnchanged(child, state)) return false;
+    try {
+      const fence = await store.verifyResumeAttemptFence({ childId: child.childId,
+        attemptId: child.resumeState.attemptId, expectedHistoryHead: child.historyHead,
+        allowPromptFailureEvidence: true });
+      if (fence?.ok !== true) return false;
+      if (confined) return fence.neverLaunchedReceipt === true && fence.postClaimTransportEmpty === true;
+      if (fence.neverLaunchedReceipt === true) return true;
+      if (child.resumeState.promptFree !== false || typeof child.resumeState.promptMessageId !== 'string') return false;
+      const origin = await store.readResumeDispatchOrigin({ childId: child.childId });
+      if (!origin || trustedHostBindingDigest(origin.binding) !== trustedHostBindingDigest(child.binding)) return false;
+      const [attempted, sent] = await Promise.all([origin.attempted, origin.sent].map(async operation => {
+        const intent = await transferLedger.readSendIntent(child.parentTaskId, operation.intentId);
+        // After contact becomes possible no other host can take the intent over.
+        return intent?.childId === child.childId && intent.operationId === operation.operationId &&
+          intent.requestDigest === operation.requestDigest && intent.contactPossible === true ? intent : null;
+      }));
+      return attempted?.promptMessageId === child.resumeState.promptMessageId && sent !== null &&
+        await transferLedger.sendIntentsShareDispatcher(child.parentTaskId, sent.intentId, attempted.intentId) === true;
+    } catch { return false; }
+  }
+
+  function resumeScopeUnchanged(child, state) {
+    return child.accessMode === 'trusted-full-host' && child.resumeState?.phase === 'starting' &&
+      child.resumeState.automaticBoundResume !== true && state?.exists === true && state.unreadable !== true &&
+      state.state === 'drained' && state.bindingMatches === true &&
+      state.resumeAttemptId !== child.resumeState.attemptId;
+  }
+
+  async function inspectResumeScope(child) {
+    if (child.accessMode !== 'trusted-full-host') return null;
+    try { return await options.trustedHostScopes?.inspectState?.(child.childId, child.binding) ?? null; }
+    catch { return null; }
+  }
+
   async function recoverDrainedResumeClaim(child, request, { alreadyDrainedOnly = false, inspectOnly = false } = {}) {
     const childId = child.childId;
     const scoped = child.accessMode === 'trusted-full-host';
@@ -15883,7 +15942,12 @@ export function createAcpChildTaskHost(options = {}) {
     const currentBranch = child.targetMode === 'current-branch';
     if (isOutputInvalidatedFailure(child) || child.outputReconciliation)
       return 'output-hold';
-    if (child.resumeState.promptFree !== true) return 'attempt-contained-prompt';
+    // A claim that never launched delivered nothing, so its prompt is retired
+    // as unconfirmed and never replayed.
+    const neverLaunched = (inspectOnly || isExplicitPromptFreeResume(request)) &&
+      typeof store.settleInterruptedResumeForReplacement === 'function' &&
+      await resumeNeverLaunched(child, await inspectResumeScope(child));
+    if (child.resumeState.promptFree !== true && !neverLaunched) return 'attempt-contained-prompt';
     const adapter = adapters.get(child.agentKind) ?? null;
     const previousClosedStatus = child.resumeState.previousStatus;
     const restoredChildForCheckout = { ...child, status: previousClosedStatus, resumeState: undefined, recoveryFence: undefined };
@@ -15917,7 +15981,7 @@ export function createAcpChildTaskHost(options = {}) {
     const args = { childId, attemptId: child.resumeState.attemptId, expectedHistoryHead: child.historyHead };
     try {
       const fenceCheck = typeof store.verifyResumeAttemptFence === 'function'
-        ? await store.verifyResumeAttemptFence(args)
+        ? await store.verifyResumeAttemptFence({ ...args, ...(neverLaunched ? { allowPromptFailureEvidence: true } : {}) })
         : {
             ok: !hasUnresolvedRecoveryEvidence(child) && !reconciliationRequired.has(childId),
             reason: 'legacy',
@@ -15980,7 +16044,7 @@ export function createAcpChildTaskHost(options = {}) {
             identity === child.binding.sessionHomeIdentity;
         } catch { return false; }
       };
-      const restore = async (resumeDrainProof = null, { allowHistoricalScopeDrain = false, sameBoot = null, confinedResumeDrainVerified = false } = {}) => {
+      const restore = async (resumeDrainProof = null, { allowHistoricalScopeDrain = false, sameBoot = null, confinedResumeDrainVerified = false, unlaunched = false } = {}) => {
         const ownerAvailable = inspectOnly ? await queueOwnershipAvailable() : (await ensureQueueOwnership()).owner;
         if (!ownerAvailable || !idle()) return 'prior-owner-unverified';
         // A nonempty or unreadable queue must use ordinary reconciliation.
@@ -16018,11 +16082,15 @@ export function createAcpChildTaskHost(options = {}) {
                 },
               }
             : { verifyDrainedRefusal: () => idle() && authorized() };
-        const restored = await store.restorePrelaunchResume({
+        const restored = await (unlaunched ? store.settleInterruptedResumeForReplacement({
+          ...args, parentTaskId: child.parentTaskId, expectedBinding: child.binding, resumeDrainProof,
+          confinedDrainVerified: confinedResumeDrainVerified,
+          neverLaunchedVerified: neverLaunched, verifyQuiescent: restoreModeOptions.verifyQuiescentResume,
+        }) : store.restorePrelaunchResume({
           ...args,
           expectedBinding: child.binding,
           ...restoreModeOptions,
-        }).catch(error => {
+        })).catch(error => {
           if (custodyHeld) return null;
           throw error;
         });
@@ -16045,27 +16113,33 @@ export function createAcpChildTaskHost(options = {}) {
             ? 'cleanup-generation-unverified' : 'refusal-receipt-missing';
         }
         if (!await verifyConfinedHomeUnchanged()) return 'writer-custody-unverified';
-        return await restore(null, { confinedResumeDrainVerified: true });
+        return await restore(null, { confinedResumeDrainVerified: true,
+          unlaunched: neverLaunched && child.resumeState.promptFree !== true });
       }
       const consumeScopeProof = (proof, sameBoot) => {
         if (!authorized() || !idle()) return 'prior-owner-unverified';
         const exactRefusal = refusal != null &&
           trustedHostUnboundScopeDigest(proof, childId) === refusal.scopeDigest;
         const exactDrain = trustedHostScopeProvesResumeDrain(proof, childId, args.attemptId, child.binding);
-        if (inspectOnly) return exactDrain && trustedResumeOwnedGroupEmpty(childId, proof)
+        const unlaunched = neverLaunched &&
+          trustedHostUnlaunchedResumeDigest(proof, childId, args.attemptId, child.binding) !== null;
+        // A prompt-carrying claim has no other route through this recovery.
+        if (child.resumeState.promptFree !== true && !unlaunched) return 'attempt-contained-prompt';
+        if (inspectOnly) return (exactDrain || unlaunched) && trustedResumeOwnedGroupEmpty(childId, proof)
           ? restore(proof) : 'cleanup-generation-unverified';
         const historicalDrain = !exactDrain && child.resumeState.automaticBoundResume !== true &&
           fenceCheck.requiresExactResumeDrain !== true &&
           trustedHostScopeProvesHistoricalResumeDrain(
           proof, childId, args.attemptId, child.binding,
           { priorBindingClosedBeforeClaim: fenceCheck.priorBindingClosedBeforeClaim, sameBoot });
-        if ((!exactRefusal && !exactDrain && !historicalDrain) ||
+        if ((!exactRefusal && !exactDrain && !historicalDrain && !unlaunched) ||
             options.confirmTrustedHostScopeRetired?.(childId, proof, { allowUnbound: true }) !== true ||
             options.trustedHostOwnedGroupEmpty?.(childId) !== true)
           return 'cleanup-generation-unverified';
         return restore(exactRefusal ? null : proof, {
           allowHistoricalScopeDrain: historicalDrain,
           sameBoot,
+          unlaunched: unlaunched && !exactRefusal,
         });
       };
       let scopeState = null;
@@ -16558,6 +16632,10 @@ export function createAcpChildTaskHost(options = {}) {
       !trustedScopeState.hasBindingDigest && trustedScopeState.resumeAttemptId === child.resumeState.attemptId &&
       trustedScopeState.drainedPriorBindingMatches === true &&
       await recoverDrainedResumeClaim(child, null, { inspectOnly: true }) === 'drained';
+    const resumeNeverLaunchedProven = child.accessMode !== "trusted-full-host"
+      ? child.status === STATUS_RECONCILIATION_REQUIRED && await resumeNeverLaunched(child, null)
+      : resumeAttemptFence?.ok === true && await resumeNeverLaunched(child, trustedScopeState) &&
+        await recoverDrainedResumeClaim(child, null, { inspectOnly: true }) === 'drained';
     const settledScopeDrainProven = await verifySettledResumeScope(child, trustedScopeState) === true;
     let retainedCleanupProven = false;
     if (child.status === STATUS_RUNNING && child.accessMode !== "trusted-full-host" && !liveTransportOpen &&
@@ -16721,7 +16799,7 @@ export function createAcpChildTaskHost(options = {}) {
     const completedTurnResumeProven = completedTurnCandidate &&
       (trustedScopeState?.sameBoot === true ? sameBootPriorOwnerGone : await proveResumeWriterGone(child));
     const checkoutWriteEffectsUnreconciled = child.status === STATUS_RECONCILIATION_REQUIRED &&
-      child.targetMode === "current-branch" && !completedTurnResumeProven &&
+      child.targetMode === "current-branch" && !completedTurnResumeProven && !resumeNeverLaunchedProven &&
       child.checkoutWriteEffectsReconciled !== true &&
       // Judge the same prompt the store settles on, not a retired queued one.
       classifyDeliveryProof(child, child.messages?.find(message =>
@@ -16780,6 +16858,7 @@ export function createAcpChildTaskHost(options = {}) {
       sameBootBoundDrainProven,
       sameBootPriorOwnerGone,
       sameBootResumeAttemptDrainProven,
+      resumeNeverLaunchedProven,
       settledScopeDrainProven,
       resumeAttemptFence,
       retainedCleanupProven,
@@ -17803,8 +17882,18 @@ export function createAcpChildTaskHost(options = {}) {
             options.trustedHostOwnedGroupEmpty(childId) !== true)
           return held('trusted-host-checkout-or-writer-changed');
         const bindingDigest = writerBindingFingerprint(lock.writerBinding);
-        const evidenceDigest = sha256(JSON.stringify({ kind: 'trusted-host-scope', proof,
-          bindingDigest, retainedStateDigest: retained, historyHead: current.historyHead.hash }));
+        // Closing the session already recorded this release. A resume refused
+        // before launch only appends its own claim and rollback to the history,
+        // so the same stopped scope, writer and checkout keep that evidence.
+        // Its rollback returns the lock to active; a contacted attempt never does.
+        const recorded = lock.trustedHostRelease;
+        const alreadyReleased = ['released', 'active'].includes(lock.state) && lock.releaseEvidenceDigest != null &&
+          lock.releaseWriterBindingDigest === bindingDigest && lock.releasedStateDigest === retained &&
+          recorded != null && ['childId', 'unit', 'bootId', 'invocationId', 'controlGroup', 'bindingDigest']
+            .every(key => recorded[key] === proof[key]);
+        const evidenceDigest = alreadyReleased ? lock.releaseEvidenceDigest
+          : sha256(JSON.stringify({ kind: 'trusted-host-scope', proof,
+            bindingDigest, retainedStateDigest: retained, historyHead: current.historyHead.hash }));
         const released = await transferLedger.reconcileCheckoutLock({ parentTaskId: child.parentTaskId,
           creatorChildId: child.worktree.creatorChildId ?? childId, worktreePath: child.worktree.path,
           childId, retainedStateDigest: retained, expectedEpoch: lock.ownerEpoch,
@@ -18168,7 +18257,8 @@ export function createAcpChildTaskHost(options = {}) {
           const verified = await options.trustedHostScopes.withAlreadyDrainedProof(childId, async proof =>
             isTrustedHostScopeReceipt(proof) && proof.childId === childId && proof.scopeEmpty === true &&
               (current.retiredResumeAttemptId == null ? trustedHostScopeProvesBinding(proof, current.binding) :
-                trustedHostScopeProvesResumeDrain(proof, childId, current.retiredResumeAttemptId, current.binding)) &&
+                trustedHostScopeProvesResumeDrain(proof, childId, current.retiredResumeAttemptId, current.binding) ||
+                trustedHostUnlaunchedResumeDigest(proof, childId, current.retiredResumeAttemptId, current.binding) !== null) &&
               options.trustedHostOwnedGroupEmpty?.(childId) === true &&
               !sendingChildren.has(childId) && !activePromptMessages.has(childId) && !cancellingChildren.has(childId));
           if (verified !== true) return { ok: false, reason: 'the exact trusted host scope is not confirmed stopped' };
@@ -20686,6 +20776,28 @@ export function createAcpChildTaskHost(options = {}) {
     return recovered;
   }
 
+  // A resume refused before launch leaves a preparing operation behind. It is
+  // proven unsent only when its exact, finished send intent names a prompt the
+  // journal marks as interrupted before launch and never records as sent.
+  function unsentResumeCheck(child) {
+    return async operation => {
+      if (operation?.childId !== child.childId || operation.parentTaskId !== child.parentTaskId ||
+          operation.state !== "preparing" || operation.delivery !== "not-dispatched" ||
+          operation.promptMessageId != null) return false;
+      let intent;
+      try { intent = await transferLedger.readSendIntent(child.parentTaskId, operation.intentId); }
+      catch { return false; }
+      if (intent?.childId !== child.childId || typeof intent.promptMessageId !== "string" ||
+          intent.operationId !== operation.operationId || intent.requestDigest !== operation.requestDigest ||
+          !["held", "settled"].includes(intent.state) || intent.delivery === "response-observed" ||
+          // A held intent can never be invoked; it may predate its receipt.
+          (intent.receipt == null ? intent.state !== "held" : intent.receipt.ok !== false) || intent.fenceHold || intent.scopePublication != null) return false;
+      const stages = (child.activity ?? []).filter(entry => entry?.messageId === intent.promptMessageId);
+      return stages.at(-1)?.prelaunchInterrupted === true &&
+        stages.every(entry => ["recorded", "failed-unconfirmed"].includes(entry.stage));
+    };
+  }
+
   async function scopeRefusalsProven(chain, parentTaskId, childId) {
     for (const refusal of chain.refusals) {
       const intent = await transferLedger.readSendIntent(parentTaskId, refusal.intentId);
@@ -21772,7 +21884,7 @@ export function createAcpChildTaskHost(options = {}) {
     if (!head) return null;
     const proofStillCurrent = () => store.scopeProofHeadMatches({ childId, head });
     const ownerEpoch = child.worktree?.ownerEpoch ?? 1;
-    const binding = await store.readContract({ childId, kind: 'target-binding' });
+    let binding = await store.readContract({ childId, kind: 'target-binding' });
     const validBindingShape = record => record?.schema === 1 && record.baselineArtifact &&
       record.creatorPath === priorWorktree.path && record.creatorChildId === creatorChildId &&
       record.branch === priorWorktree.branch && record.baseHead === priorWorktree.baseHead &&
@@ -21787,6 +21899,12 @@ export function createAcpChildTaskHost(options = {}) {
     if (childId === checkoutOwnerId && checkoutLock?.ownerEpoch != null &&
         checkoutLock.ownerEpoch !== ownerEpoch) return null;
     let operation = await store.readContract({ childId, kind: 'dispatch-operation' });
+    const isUnsent = unsentResumeCheck(child);
+    if (operation && await isUnsent(operation)) {
+      const sent = await store.readSentDispatchScope?.({ childId, ownerEpoch, isUnsent });
+      if (!sent) return null;
+      ({ operation, binding } = sent);
+    }
     // A manual as-is reopen advances the checkout epoch without the earlier
     // resume-time scope proof. The original binding stays exact when it is
     // still the active checkout's preserved scope digest for this same child
@@ -21814,7 +21932,7 @@ export function createAcpChildTaskHost(options = {}) {
       const scopeDigest = (wholeCopy || scope) && sha256(JSON.stringify(scope));
       if (!wholeCopy && (!scopeDigest || binding.scopeDigest !== scopeDigest)) return null;
       if (binding.scopeOperation && !scopeOperationMatches(operation, binding.scopeOperation)) {
-        const chain = await store.readScopeRefusalChain?.({ childId, scopeOperation: binding.scopeOperation });
+        const chain = await store.readScopeRefusalChain?.({ childId, scopeOperation: binding.scopeOperation, isUnsent });
         if (chain && chain.refusals.at(-1)?.evidenceId === operation.evidenceId &&
             await scopeRefusalsProven(chain, parentTaskId, childId)) {
           operation = chain.operation;
@@ -21918,7 +22036,8 @@ export function createAcpChildTaskHost(options = {}) {
   async function recoverCurrentBranchScopeForChild(child, { trustedFullHost,
     writeScope = null, allowHeldResponseObserved = false } = {}) {
     const { childId, parentTaskId } = child;
-    const chain = await store.readScopeRefusalChain?.({ childId, allowHeldResponseObserved });
+    const chain = await store.readScopeRefusalChain?.({ childId, allowHeldResponseObserved,
+      isUnsent: unsentResumeCheck(child) });
     if (!chain || !await scopeRefusalsProven(chain, parentTaskId, childId)) return null;
     const operation = chain.operation;
     const intent = await recoverScopePublication(parentTaskId,
@@ -24468,6 +24587,7 @@ export function createAcpChildTaskHost(options = {}) {
       return fail(reason, { childId, status: restored.status, delivery: "not-dispatched", ...receipt });
     }
     let sessionCreationInvoked = false;
+    let resumeAdmissionRefusal = null;
     async function retireUnstartedChild(reason) {
       // Prevent a concurrent cancel from writing CANCELLING after the terminal
       // status has already been queued. No adapter session has been attempted.
@@ -24949,6 +25069,18 @@ export function createAcpChildTaskHost(options = {}) {
                 throw Object.assign(new Error(errorMessage(cause), { cause }), { code: "ACP_STARTUP_RETIRED" });
               }
             }
+            // A stale selection, target or runtime is refused here, while the
+            // claim still proves that nothing was launched. After the marker the
+            // same refusal would hold the saved session and its write scope.
+            if (typeof adapter.verifySessionAdmission === "function") {
+              try { await adapter.verifySessionAdmission(sessionArgs); }
+              catch (cause) {
+                noteCouncilNoContact(request, sessionCreationInvoked);
+                resumeAdmissionRefusal = errorMessage(cause);
+                throw Object.assign(new Error(resumeAdmissionRefusal, { cause }), { code: "ACP_STARTUP_RETIRED" });
+              }
+              invokeCheckedSync();
+            }
             if (typeof store.markResumeContact !== "function") throw Error("resume contact marker is unavailable");
             // Persist before creating any transport. After a crash, only an
             // explicitly unmarked claim can safely return to its prior state.
@@ -25068,6 +25200,17 @@ export function createAcpChildTaskHost(options = {}) {
       // error. Cleanup and provider delivery are separate facts.
       const beforeTransport = request.resumeChildId == null && request.reopenChildId == null && reusedHandoff === null &&
         !hadUnconfirmedTrustedHostChild && trustedHostInvocations === 1 && isBeforeTransportRefusal(error);
+      // Keep the same proof for a contacted resume claim: it stays held, but its
+      // recovery no longer depends on what the scope record does not show.
+      if (request.resumeChildId === childId && request.resumeContactMarked === true &&
+          (request.trustedHostSelection === null || trustedHostInvocations === 1) && isBeforeTransportRefusal(error)) {
+        try {
+          const claimed = (await store.read({ childId })).child;
+          if (claimed.resumeState?.attemptId === request.resumeAttemptId) await store.appendEvidence?.({
+            childId, kind: 'cleanup-proof', reason: 'resume-never-launched', attemptId: request.resumeAttemptId,
+            binding: { sessionId: claimed.binding?.sessionId, connectionId: claimed.binding?.connectionId } });
+        } catch { /* Without the receipt the claim stays held. */ }
+      }
       let diagnosticsCleanupFailed = false;
       if (request.trustedHostSelection != null && sessionCreationInvoked)
         request.pendingHostCleanupError = error;
@@ -25095,6 +25238,13 @@ export function createAcpChildTaskHost(options = {}) {
       if (!hadUnconfirmedTrustedHostChild && trustedHostInvocations === 1 &&
           isCatalogSelectionRefused(error)) unconfirmedTrustedHostChildren.delete(childId);
       try { await flushProgress(childId); } catch {}
+      if (error?.code === "ACP_STARTUP_RETIRED" && !sessionCreationInvoked && resumeAdmissionRefusal !== null) {
+        // The admission check ran before any transport, so the send is unsent.
+        if (request.dispatchState) request.dispatchState.provenNoContact = true;
+        const reason = "the saved session was not resumed; nothing was launched: " + resumeAdmissionRefusal;
+        return await refusePrecontactResume(reason, { code: "resume_admission_refused",
+          retryable: true, nextAction: "retry_resume" }) ?? await retireUnstartedChild(reason);
+      }
       if (error?.code === "ACP_STARTUP_RETIRED" && !sessionCreationInvoked)
         return await retireUnstartedChild("startup was cancelled before an ACP session was created");
       // An unchanged checkout does not prove that a failed adapter start has
@@ -25232,7 +25382,7 @@ export function createAcpChildTaskHost(options = {}) {
       // writer release. Keep the exact contacted claim for reconciliation.
       if (request.resumeChildId === childId && request.trustedHostSelection === null &&
           request.resumeContactMarked && !diagnosticsCleanupFailed &&
-          isConfinedAttemptDrained(error) && typeof store.appendEvidence === 'function') {
+          (isConfinedAttemptDrained(error) || isBeforeTransportRefusal(error)) && typeof store.appendEvidence === 'function') {
         await store.appendEvidence({
           childId, kind: 'cleanup-proof', reason: 'resume-attempt-cleanup',
           attemptId: request.resumeAttemptId,
@@ -27519,6 +27669,9 @@ export function createAcpChildTaskHost(options = {}) {
     // New launches, and follow-ups to a session already started on the updated
     // runtime. A session started before the update never matches here.
     const newCodexRuntime = codexStartsNewRuntime(request);
+    // Judged before the route rollover below rewrites the requested runtime.
+    const followsCatalog = newCodexRuntime && codexLaunchFollowsCatalog(adapter, request.agentConfig, readiness,
+      readiness.runtimeRevision !== request.agentConfig.runtimeRevision);
     const alreadyUpdatedChild = continuedChild !== null && request.actor === "codex" &&
       request.resumeChildId === null && request.reopenChildId === null && !request.autopilotCapability &&
       continuedChild.runtimeRevision === readiness.runtimeRevision;
@@ -27537,7 +27690,7 @@ export function createAcpChildTaskHost(options = {}) {
       const explicitResume = request.resumeChildId !== null && !request.automaticBoundResume &&
         (request.actor === "user" || request.actor === "codex");
       // The owner's new session may follow changes to other models only.
-      const adoptCatalogRevision = explicitResume || newCodexRuntime ||
+      const adoptCatalogRevision = explicitResume || followsCatalog ||
         (request.actor === "user" && request.resumeChildId === null &&
           selectedModelUnchanged(adapter, request.agentConfig, readiness));
       const adoptRuntimeRevision = explicitResume || (newCodexRuntime && request.trustedHostSelection == null);
@@ -29587,8 +29740,11 @@ export function createAcpChildTaskHost(options = {}) {
       return fail("uncertain or pending follow-ups must settle before closing for replacement",
         { code: "queued_delivery_uncertain", delivery: "not-dispatched" });
     }
+    // A resume that never launched wrote nothing. The settlement below must
+    // then prove exactly that, and may not fall back to another drain proof.
+    const unlaunchedResume = await resumeNeverLaunched(child, await inspectResumeScope(child));
     if (child.targetMode === "current-branch" && child.checkoutWriteEffectsReconciled !== true &&
-        !completedRestartClose &&
+        !completedRestartClose && !unlaunchedResume &&
         classifyDeliveryProof(child) !== "not-dispatched") {
       return fail("this writer's checkout write effects are not reconciled; reconcile the checkout before verified closure",
         { code: "checkout_write_effects_unreconciled", status: STATUS_RECONCILIATION_REQUIRED, delivery: "not-dispatched" });
@@ -29629,7 +29785,7 @@ export function createAcpChildTaskHost(options = {}) {
           try { scopeState = await options.trustedHostScopes.inspectState(childId, child.binding); }
           catch { scopeState = null; }
         }
-        const scopeReady = Boolean(scopeState?.exists === true && !scopeState.hasBindingDigest &&
+        const scopeReady = unlaunchedResume || Boolean(scopeState?.exists === true && !scopeState.hasBindingDigest &&
           (scopeState.resumeAttemptId === null || scopeState.resumeAttemptId === attemptId) &&
           (["unstarted", "drained"].includes(scopeState.state) ||
             (scopeState.state === "bound" && (!scopeState.sameBoot ||
@@ -29639,13 +29795,15 @@ export function createAcpChildTaskHost(options = {}) {
             { code: "transport_bound", status: STATUS_RECONCILIATION_REQUIRED, delivery: "not-dispatched" });
         }
         const drainConsume = async proof => {
+          if (unlaunchedResume &&
+              trustedHostUnlaunchedResumeDigest(proof, childId, attemptId, child.binding) === null) return null;
           if (options.confirmTrustedHostScopeRetired?.(childId, proof, { allowUnbound: true }) !== true ||
               options.trustedHostOwnedGroupEmpty?.(childId) !== true) return null;
           await store.settleInterruptedResumeForReplacement({
             childId, parentTaskId, attemptId, expectedBinding: child.binding,
             expectedHistoryHead: child.historyHead, resumeDrainProof: proof,
             allowHistoricalScopeDrain: true, sameBoot: scopeState?.sameBoot ?? null,
-            verifyQuiescent: verifyResumeWriter,
+            neverLaunchedVerified: unlaunchedResume, verifyQuiescent: verifyResumeWriter,
           });
           reconciliationRequired.delete(childId);
           unconfirmedTrustedHostChildren.delete(childId);
@@ -35307,10 +35465,9 @@ export function createAcpChildTaskHost(options = {}) {
       return { modelId: config.modelId, effortId: config.effortId,
         accessMode: config.accessMode === TRUSTED_ACCESS || trusted != null ? TRUSTED_ACCESS : 'ordinary',
         targetMode: config.targetMode ?? 'read-only',
-        // A runtime update is judged by its own route rules above. Without one,
-        // the selected model itself must be unchanged or Send will refuse it.
+        // A runtime update is judged by its own route rules above.
         offered, grantMatches: offered && routeMatches &&
-          (runtimeChanged || !catalogChanged || selectionSurvivesCatalog(adapter, config, data)),
+          codexLaunchFollowsCatalog(adapter, config, data, runtimeChanged),
         runtimeChanged, catalogChanged,
         ...(inSelectionGroup(config) ? { selectionGroupMatches: groupMemberIsCurrent(adapter, config, data) } : {}),
         ...(binding === null ? {} : { trustedHostBinding: binding.state,

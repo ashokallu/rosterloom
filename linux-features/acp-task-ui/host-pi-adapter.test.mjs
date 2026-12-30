@@ -9,6 +9,7 @@ import { ScriptedAgent } from "../../scripts/acp/lab/scripted-agent.mjs";
 import { createAcpChildTaskHost } from "./host-child-task-service.mjs";
 import { createPiMultiReadOnlyAdapter, createPiReadOnlyAdapter, piMultiRuntimeRevision } from "./host-pi-adapter.mjs";
 import { createPiExtendedMultiReadOnlyAdapter } from "./host-pi-api-key-adapter.mjs";
+import { isBeforeTransportRefusal, witnessResume } from "./host-catalog-lease.mjs";
 import { assertBindingPersists } from "./child-task-binding.fixture.mjs";
 import { assertRuntimeChangeStopsSession } from "./session-runtime.fixture.mjs";
 
@@ -877,6 +878,16 @@ test("Pi can resume a prior sessionId without a new session/new", async () => {
     assert.equal(resumed.resumed, true);
     assert.equal(resumed.sessionId, first.sessionId);
     await assert.rejects(adapter.resumeSession({ childId: "pi-resume-bad", sessionId: "", ...base }), /prior sessionId/);
+    const staleResume = { childId: "pi-resume-stale", sessionId: "saved-session", ...base,
+      selection: { ...base.selection, runtimeRevision: "f".repeat(64) } };
+    // Refused before it asked for a transport, so the host may retry the claim.
+    await assert.rejects(adapter.resumeSession(staleResume), error => /effort, or catalog changed/.test(error.message) &&
+      isBeforeTransportRefusal(error));
+    // Once an accepted resume asks for its transport, a later failure is not such a refusal.
+    await assert.rejects(witnessResume(async () => {
+      await adapter.resumeSession({ ...staleResume, selection: base.selection });
+      throw Error('after launch');
+    })(), error => error.message === 'after launch' && !isBeforeTransportRefusal(error));
   } finally { assert.equal((await adapter.shutdown()).confirmedEmpty, true); }
 });
 

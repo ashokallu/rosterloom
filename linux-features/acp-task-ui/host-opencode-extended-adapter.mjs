@@ -3,7 +3,7 @@
 import { createHash } from "node:crypto";
 import { readFile, realpath } from "node:fs/promises";
 import path from "node:path";
-import { createCatalogLease, catalogSelectionRefused } from './host-catalog-lease.mjs';
+import { createCatalogLease, catalogSelectionRefused, witnessResume } from './host-catalog-lease.mjs';
 import { TESTED_ACP_VERSIONS } from './host-system-runtime.mjs';
 import { fileURLToPath } from "node:url";
 
@@ -529,6 +529,6 @@ export async function createOpenCodeExtendedMultiReadOnlyAdapter({ featureDir,
         return { target: checkoutWriterProof.checkoutPath };
       if (!["read-only", "isolated-worktree"].includes(targetMode)) throw new Error("OpenCode current-branch writes are not available");
       return { target: "/workspace" };
-    }, createSession, resumeSession, sendMessage, cancel, shutdown,
+    }, createSession, resumeSession: witnessResume(resumeSession), sendMessage, cancel, shutdown,
     sessionRuntime: async childId => byChild.has(childId) ? byChild.get(childId).sessionRuntime(childId) : null });
 }

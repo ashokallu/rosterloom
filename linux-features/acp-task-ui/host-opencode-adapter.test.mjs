@@ -677,6 +677,19 @@ test("OpenCode can resume a prior sessionId without a new session/new", async ()
     assert.equal(resumed.resumed, true);
     assert.equal(resumed.sessionId, first.sessionId);
     await assert.rejects(adapter.resumeSession({ childId: "opencode-resume-bad", sessionId: "", targetMode: "read-only", target: "/workspace", selection }), /prior sessionId/);
+    // The copied adapter brands with its own copy of the lease module.
+    const { isBeforeTransportRefusal, witnessResume } =
+      await import(pathToFileURL(path.join(featureDir, "host-catalog-lease.mjs")).href);
+    const staleResume = { childId: "opencode-resume-stale", sessionId: "saved-session", targetMode: "read-only", target: "/workspace",
+      selection: { ...selection, runtimeRevision: "f".repeat(64) } };
+    // Refused before it asked for a transport, so the host may retry the claim.
+    await assert.rejects(adapter.resumeSession(staleResume), error => /runtime or model catalog changed/.test(error.message) &&
+      isBeforeTransportRefusal(error));
+    // Once an accepted resume asks for its transport, a later failure is not such a refusal.
+    await assert.rejects(witnessResume(async () => {
+      await adapter.resumeSession({ ...staleResume, selection: selection });
+      throw Error('after launch');
+    })(), error => error.message === 'after launch' && !isBeforeTransportRefusal(error));
     await adapter.shutdown();
   } finally { await rm(root, { recursive: true, force: true }); }
 });

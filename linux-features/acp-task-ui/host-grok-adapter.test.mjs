@@ -11,6 +11,7 @@ import { createGrokReadOnlyAdapter, GrokCatalogTransport, GROK_VENDOR_NOTICE_BOU
   grokUsageArtifactLocator } from "./host-grok-adapter.mjs";
 import { GROK_REVIEW_TRACES } from "./grok-review-trace.fixture.mjs";
 import { assertBindingPersists } from "./child-task-binding.fixture.mjs";
+import { isBeforeTransportRefusal, witnessResume } from './host-catalog-lease.mjs';
 
 const featureDir = path.dirname(fileURLToPath(import.meta.url));
 const coreDir = path.resolve(featureDir, "../../scripts/acp");
@@ -1024,6 +1025,16 @@ test('Grok can resume a prior sessionId without a new session/new', async () => 
     assert.equal(resumed.sessionId, first.sessionId);
     await assert.rejects(adapter.resumeSession({ childId: 'grok-resume-bad', sessionId: '',
       targetMode: 'read-only', target: '/workspace', selection }), /prior sessionId/);
+    const staleResume = { childId: 'grok-resume-stale', sessionId: 'saved-session', targetMode: 'read-only', target: '/workspace',
+      selection: { ...selection, runtimeRevision: 'f'.repeat(64) } };
+    // Refused before it asked for a transport, so the host may retry the claim.
+    await assert.rejects(adapter.resumeSession(staleResume), error => /provider route changed before session creation/.test(error.message) &&
+      isBeforeTransportRefusal(error));
+    // Once an accepted resume asks for its transport, a later failure is not such a refusal.
+    await assert.rejects(witnessResume(async () => {
+      await adapter.resumeSession({ ...staleResume, selection: selection });
+      throw Error('after launch');
+    })(), error => error.message === 'after launch' && !isBeforeTransportRefusal(error));
   } finally { assert.equal((await adapter.shutdown()).confirmedEmpty, true); }
 });
 

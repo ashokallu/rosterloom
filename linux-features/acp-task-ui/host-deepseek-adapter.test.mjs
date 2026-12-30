@@ -11,6 +11,7 @@ import { TESTED_ACP_VERSIONS } from './host-system-runtime.mjs';
 import { DISPATCH_ACK_TIMEOUT_MS } from './host-release-contracts.mjs';
 import { createAcpChildTaskHost } from './host-child-task-service.mjs';
 import { createChildTransferLedger } from './host-child-transfer-ledger.mjs';
+import { isBeforeTransportRefusal, witnessResume } from './host-catalog-lease.mjs';
 import { createChildTaskStore } from './child-task-store-v2.mjs';
 import { assertRuntimeChangeStopsSession } from "./session-runtime.fixture.mjs";
 
@@ -828,6 +829,16 @@ test('DeepSeek can resume a prior sessionId without a new session/new', async ()
     assert.equal((await adapter.cancel({ childId: 'resume-target', ...resumed, jobId: result.nextJobId })).reconciled, true);
     await assert.rejects(adapter.resumeSession({ childId: 'resume-bad', sessionId: '',
       targetMode: 'read-only', target: '/workspace', selection }), /prior sessionId/);
+    const staleResume = { childId: 'resume-stale', sessionId: 'saved-session', targetMode: 'read-only', target: '/workspace',
+      selection: { ...selection, runtimeRevision: 'f'.repeat(64) } };
+    // Refused before it asked for a transport, so the host may retry the claim.
+    await assert.rejects(adapter.resumeSession(staleResume), error => /selection or target is stale/.test(error.message) &&
+      isBeforeTransportRefusal(error));
+    // Once an accepted resume asks for its transport, a later failure is not such a refusal.
+    await assert.rejects(witnessResume(async () => {
+      await adapter.resumeSession({ ...staleResume, selection: selection });
+      throw Error('after launch');
+    })(), error => error.message === 'after launch' && !isBeforeTransportRefusal(error));
   } finally { assert.equal((await adapter.shutdown()).confirmedEmpty, true); }
 });
 

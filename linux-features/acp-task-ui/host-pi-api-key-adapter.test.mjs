@@ -14,6 +14,7 @@ import { assertBindingPersists } from "./child-task-binding.fixture.mjs";
 import { piProductionOutputTokens } from "./host-pi-api-key-runtime.mjs";
 import { PI_API_KEY_PROVIDERS as configuredProviders, piReadProbeOutputTokens } from "./host-pi-api-key-providers.mjs";
 import { createSlashCommandCatalog } from "./host-slash-commands.mjs";
+import { isBeforeTransportRefusal, witnessResume } from "./host-catalog-lease.mjs";
 import { assertRuntimeChangeStopsSession } from "./session-runtime.fixture.mjs";
 
 // Synthetic ACP catalogs for these adapter tests, not production model policy.
@@ -1486,6 +1487,16 @@ test('Pi can resume a prior sessionId without a new session/new', async t => {
     assert.equal(resumed.resumed, true);
     assert.equal(resumed.sessionId, first.sessionId);
     await assert.rejects(adapter.resumeSession({ childId: "pi-api-resume-bad", sessionId: "", ...base }), /prior sessionId/);
+    const staleResume = { childId: "pi-api-resume-stale", sessionId: "saved-session", ...base,
+      selection: { ...base.selection, runtimeRevision: "f".repeat(64) } };
+    // Refused before it asked for a transport, so the host may retry the claim.
+    await assert.rejects(adapter.resumeSession(staleResume), error => /runtime or selected catalog changed/.test(error.message) &&
+      isBeforeTransportRefusal(error));
+    // Once an accepted resume asks for its transport, a later failure is not such a refusal.
+    await assert.rejects(witnessResume(async () => {
+      await adapter.resumeSession({ ...staleResume, selection: base.selection });
+      throw Error('after launch');
+    })(), error => error.message === 'after launch' && !isBeforeTransportRefusal(error));
   } finally { assert.equal((await adapter.shutdown()).confirmedEmpty, true); }
 });
 

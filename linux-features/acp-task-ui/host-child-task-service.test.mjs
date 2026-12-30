@@ -13,7 +13,7 @@ import { createAcpChildTaskHost } from "./host-child-task-service.mjs";
 import { loadProjectCouncilDefaults } from "./host-council-defaults.mjs";
 import { createChildTransferLedger, transferLaneKey } from "./host-child-transfer-ledger.mjs";
 import { sessionHomeIdentity } from "./host-session-home.mjs";
-import { catalogSelectionRefused } from "./host-catalog-lease.mjs";
+import { beforeTransportRefusal, catalogSelectionRefused } from "./host-catalog-lease.mjs";
 import { createAssignmentLane } from "./host-assignment-lane.mjs";
 import { dispatchNative } from "./host-native-dispatch.mjs";
 import { createTrustedHostRoutes, trustedWorkspaceIdentity } from "./host-trusted-host-access.mjs";
@@ -6789,6 +6789,37 @@ test("(#11-#20) confined uncontacted SESSION_CREATE_FAILED resume claim retires 
   assert.equal(f.resumeCalls.length, 1);
   assert.equal(f.prompts.length, 0);
 });
+
+for (const message of ["", "Go on"]) for (const branded of [true, false])
+  test(`a confined ${message === "" ? "no-prompt" : "prompt-carrying"} resume ${branded
+    ? "refused before its transport can be tried again" : "that may have started a transport stays held"}`, async t => {
+    const f = await fixture(t, { storeKind: "v2" });
+    const childId = await f.seedPrior({ status: "succeeded", targetMode: "read-only" });
+    const { binding } = (await f.store.read({ childId })).child;
+    const request = { conversationId: "parent", agentKind: "test-agent", targetMode: "read-only",
+      acknowledgedDirectBranch: false, agentConfig, resumeChildId: childId };
+    const resume = async text => {
+      const direct = { ...request, message: text };
+      const grant = await f.host.commitOwnerDirectSend(direct);
+      return grant.ok ? await f.host.send({ ...direct, ownerDirectToken: grant.json.ownerDirectToken }) : grant;
+    };
+    const stale = new Error("The saved selection is stale");
+    f.setResumeError(branded ? beforeTransportRefusal(stale) : stale);
+    assert.equal((await resume(message)).ok, false);
+    assert.equal((await f.store.read({ childId })).child.resumeState.contactPossible, true);
+    f.setResumeError(null);
+    const preflight = await f.host.read({ conversationId: "parent", childId, resumePreflight: true });
+    assert.equal(preflight.json.child.recoveryDecision.actions.resume.allowed, branded);
+    // An unconfirmed prompt is never sent again: the retry carries none.
+    let retried = await resume("");
+    if (branded && retried.code === "resume_recovered_retry") retried = await resume("");
+    assert.equal(retried.ok, branded, retried.error);
+    assert.equal(f.resumeCalls.length, branded ? 2 : 1);
+    assert.equal(f.prompts.length, 0);
+    const { child } = await f.store.read({ childId });
+    assert.equal(child.binding.sessionId, binding.sessionId);
+    if (!branded) assert.equal(child.resumeState.contactPossible, true);
+  });
 
 test("(#11-#20) contacted confined SESSION_CREATE_FAILED requires positive cleanup-proof independent of stale-owner reclamation", async (t) => {
   const f = await fixture(t, { storeKind: "v2" });

@@ -4,7 +4,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { lstatSync, realpathSync, statSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
-import { isBeforeTransportRefusal } from './host-catalog-lease.mjs';
+import { isBeforeTransportRefusal, witnessLaunch, witnessResume } from './host-catalog-lease.mjs';
 import { isDeepStrictEqual } from 'node:util';
 import { GROK_MODEL_ID, parseGrokInitializeCatalog } from "./host-grok-protocol.mjs";
 
@@ -546,7 +546,7 @@ export async function createGrokReadOnlyAdapter({ featureDir, verifyRuntime,
         proof?.confinementVerified !== true || typeof proof.cliVersion !== "string" || !proof.cliVersion) {
       return { refreshed: false, reason: reason(proof) };
     }
-    const launched = await createConfinedTransport({ discovery: true });
+    const launched = await witnessLaunch(createConfinedTransport)({ discovery: true });
     await requireLaunchIdentity(launched, proof);
     const transport = new GrokCatalogTransport(launched.transport);
     pendingCleanup.add(transport);
@@ -711,7 +711,7 @@ export async function createGrokReadOnlyAdapter({ featureDir, verifyRuntime,
         if (typeof prepareTrustedHostUsage === "function") {
           await prepareTrustedHostUsage(contextWindows);
         }
-        const started = await createTrustedHostTransport({
+        const started = await witnessLaunch(createTrustedHostTransport)({
           ...(projectRoot === null ? {} : { projectRoot }), childId, parentTaskId, targetMode, target, worktree,
           ...(diagnostics === null ? {} : { diagnostics }),
           ...(direct ? { checkoutWriterProof, verifyCurrentCheckout } : {}),
@@ -783,7 +783,7 @@ export async function createGrokReadOnlyAdapter({ featureDir, verifyRuntime,
         await cleanupTransport(transport); throw error;
       }
     } else {
-      launched = await createConfinedTransport({ ...(projectRoot === null ? {} : { projectRoot }), childId, ...(priorChildId ? { priorChildId } : {}), parentTaskId, targetMode, target, worktree,
+      launched = await witnessLaunch(createConfinedTransport)({ ...(projectRoot === null ? {} : { projectRoot }), childId, ...(priorChildId ? { priorChildId } : {}), parentTaskId, targetMode, target, worktree,
         ...(direct ? { checkoutWriterProof, verifyCurrentCheckout } : {}),
         ...(selection?.toolNetworkDisabled === true ? { toolNetworkDisabled: true } : {}),
         ...(diagnostics === null ? {} : { diagnostics }),
@@ -1104,7 +1104,7 @@ export async function createGrokReadOnlyAdapter({ featureDir, verifyRuntime,
     trustedHost: hostCapable,
     trustedHostTargetModes: hostCapable ? ["read-only", "isolated-worktree", "current-branch"] : [],
     readOnlyRole: { roleId: "grok-readonly-contributor" }, worktreeRole: { roleId: "grok-worktree-contributor" }, readinessCheck, discoverModelOptions,
-    resolveTarget, createSession, resumeSession, sendMessage, setSessionEffort, cancel, shutdown,
+    resolveTarget, createSession, resumeSession: witnessResume(resumeSession), sendMessage, setSessionEffort, cancel, shutdown,
     // Observed only: the host compares the two before it sends a follow-up.
     sessionRuntime: async childId => {
       const session = sessions.get(childId);

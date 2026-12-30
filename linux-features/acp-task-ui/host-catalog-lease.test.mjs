@@ -13,7 +13,7 @@ import { createMimoAdapter } from './host-mimo-adapter.mjs';
 import { createQwenAdapter } from './host-qwen-adapter.mjs';
 import { createAcpChildTaskHost } from './host-child-task-service.mjs';
 import { createCatalogLease, catalogSelectionRefused, isCatalogSelectionRefused,
-  beforeTransportRefusal, isBeforeTransportRefusal } from './host-catalog-lease.mjs';
+  beforeTransportRefusal, isBeforeTransportRefusal, witnessLaunch, witnessResume } from './host-catalog-lease.mjs';
 const runtimeRevision = 'a'.repeat(64), oldRevision = 'b'.repeat(64), newRevision = 'c'.repeat(64);
 const models = ids => ids.map(id => ({ id, effortOptions: [{ id: 'max' }] }));
 test('a known catalog survives sibling changes, never selected-tuple or admission revocation', () => {
@@ -346,12 +346,17 @@ test('an owner send needs proof of the hidden route and refuses a changed one', 
   assert.equal(f.state.created.length, 0);
 });
 
-test('a model refresh reports a match only for a selection Send would accept', async t => {
+test('a model refresh reports a match only for a selection a new launch accepts', async t => {
   const cases = [
-    ['deepseek', proof('route', 'new'), siblingChange(), true],
-    ['deepseek', proof('other route', 'new'), siblingChange(), false],
+    // The rows alone still offer a model whose hidden provider route changed.
+    ...['deepseek', 'qwen-code', 'mimo', 'mcode'].flatMap(kind => [
+      [kind, proof('route', 'new'), siblingChange(), true],
+      [kind, proof('other route', 'new'), siblingChange(), false],
+    ]),
     ['test-agent', null, siblingChange(), true],
-    ['test-agent', null, [row('chosen', { contextLimit: 2000 }), row('sibling')], false],
+    ['test-agent', null, [row('chosen', { contextLimit: 2000 }), row('sibling')], true],
+    ['test-agent', null, [row('new'), row('sibling')], false],
+    ['test-agent', null, [row('chosen', { effortOptions: [{ id: 'max', label: 'Max' }] }), row('sibling')], false],
     ['opencode', null, siblingChange(), true],
   ];
   for (const [kind, identities, rows, matches] of cases) {
@@ -369,5 +374,28 @@ test('a model refresh reports a match only for a selection Send would accept', a
     assert.equal(refreshed.json.selections[0].catalogChanged, true, kind);
     assert.equal(refreshed.json.grantMatches, matches, kind);
     assert.equal(refreshed.json.nextAction === 'selection-refresh-required', !matches, kind);
+    const sent = await f.host.codexSend({ conversationId: 'parent', sourceThreadId: 'parent', sourceTurnId: 'turn',
+      sourceHostId: 'local', sourceCallId: 'send-call', message: 'synthetic request', targetMode: 'read-only',
+      agentKind: kind, modelId: 'chosen', effortId: 'high' });
+    assert.equal(sent.ok, matches, `${kind}: ${sent.error}`);
+    assert.equal(f.state.created.length, matches ? 1 : 0, kind);
+    if (matches) assert.equal(f.state.created[0].catalogRevision, await f.currentRevision(), kind);
   }
+});
+
+test('only a resume that asked for no transport is branded as never launched', async () => {
+  const branded = async open => {
+    try { await witnessResume(open)(); } catch (error) { return isBeforeTransportRefusal(error); }
+    throw Error('the resume did not fail');
+  };
+  const fail = () => { throw Error('failed'); };
+  const launched = witnessLaunch(async () => ({ transport: {} }));
+  const refusal = startupError => witnessLaunch(async () => ({ transport: null, startupError }));
+  assert.equal(await branded(async () => fail()), true);
+  assert.equal(await branded(async () => { await launched(); fail(); }), false);
+  assert.equal(await branded(async () => { await witnessLaunch(fail)(); }), false, 'a launch that threw');
+  assert.equal(await branded(async () => { await refusal(beforeTransportRefusal(Error('refused')))(); fail(); }), true);
+  assert.equal(await branded(async () => { await refusal(Error('refused'))(); fail(); }), false, 'an unproven refusal');
+  assert.equal(await branded(witnessResume(async () => { await launched(); fail(); })), false, 'a nested adapter');
+  await launched();
 });

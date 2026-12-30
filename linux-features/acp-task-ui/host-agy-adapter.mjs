@@ -15,7 +15,7 @@
 
 import { createSessionEffortSetter } from "./host-agent-config.mjs";
 import { validAcpMemoryToolArgs } from './host-memory-access.mjs';
-import { isBeforeTransportRefusal, markConfinedAttemptDrained } from './host-catalog-lease.mjs';
+import { beforeTransportRefusal, isBeforeTransportRefusal, markConfinedAttemptDrained, witnessLaunch, witnessResume } from './host-catalog-lease.mjs';
 import { launchedRuntime } from './host-trusted-host-access.mjs';
 import { createHash, randomUUID } from "node:crypto";
 import { constants as fsConstants, lstatSync, realpathSync, statSync } from "node:fs";
@@ -887,8 +887,8 @@ export async function createAgyReadOnlyAdapter({ featureDir, coreDir = path.join
   async function launchOwnedTransport(options = undefined, trustedHost = null) {
     if (trustedHost !== null && typeof createTrustedHostTransport !== "function")
       throw Error("Antigravity trusted-host transport is unavailable");
-    const pending = Promise.resolve().then(() => trustedHost === null ? createLeasedTransport(options)
-      : createTrustedHostTransport({ ...options, trustedHost }));
+    const pending = Promise.resolve().then(witnessLaunch(() => trustedHost === null ? createLeasedTransport(options)
+      : createTrustedHostTransport({ ...options, trustedHost })));
     pendingLaunches.add(pending);
     let launched;
     try { launched = await pending; } finally { pendingLaunches.delete(pending); }
@@ -988,14 +988,32 @@ export async function createAgyReadOnlyAdapter({ featureDir, coreDir = path.join
     return { target };
   }
 
-  async function openSession({ childId, sessionId: resumeSessionId = null, priorChildId = null, projectRoot = null, parentTaskId, targetMode, target, worktree,
-    checkoutWriterProof = null, verifyCurrentCheckout = null, relocatedWorkspace = null, selection, onProgress, onOutputChunk,
-    onPromptResponse = null, diagnostics = null, trustedHost = null, writerScopeAuthority = null, assignment = null,
-    browser = false }) {
-    if (resumeSessionId !== null && (typeof resumeSessionId !== 'string' || !resumeSessionId)) throw Error('Antigravity resume requires a prior sessionId');
+  // A close whose first cleanup check was inconclusive leaves its entry behind.
+  // Once that same transport proves it is empty, the entry must not block a
+  // resume. A session nobody closed is never reaped here.
+  async function retireClosedSession(childId) {
+    const session = sessions.get(childId);
+    if (!session) return true;
+    if (session.turnSettled || session.cancelIntent !== true && session.transport.closed !== true) return false;
+    let cleanup = null;
+    try { cleanup = await session.transport.reap({ allowEscalated: true }); } catch {}
+    if (!cleanupProven(cleanup, session.accessMode === "trusted-full-host")) return false;
+    if (sessions.get(childId) === session) sessions.delete(childId);
+    return !sessions.has(childId);
+  }
+
+  const staleSession = reason => Object.assign(
+    new Error(`Antigravity selection, target, or runtime is stale (${reason})`), { staleReason: reason });
+
+  // Everything that can refuse a session before a transport exists. Resumes run
+  // it once before the host records possible contact, and again when opening.
+  async function admitSession({ childId, sessionId: resumeSessionId = null, projectRoot = null, targetMode, target,
+    worktree, checkoutWriterProof = null, verifyCurrentCheckout = null, selection, trustedHost = null }) {
     if (shuttingDown) throw new Error("Antigravity adapter is shutting down");
     const hostAccess = trustedHost !== null;
-    const proof = await runtimeProof({ fresh: false, hostAccess });
+    // One unavailable check can be a timed-out probe. Check once more; the
+    // approved runtime revision must still match exactly.
+    const proof = await runtimeProof({ fresh: false, hostAccess }) ?? await runtimeProof({ fresh: true, hostAccess });
     const chosen = catalog?.modelOptions.find((entry) => entry.id === selection?.modelId) ?? null;
     const isolatedTargetValid = targetMode === "isolated-worktree" &&
       worktree?.lifecycleState === "active" && typeof worktree.path === "string" &&
@@ -1003,6 +1021,36 @@ export async function createAgyReadOnlyAdapter({ featureDir, coreDir = path.join
     const directTargetValid = targetMode === "current-branch" && target === projectRoot &&
       target === checkoutWriterProof?.checkoutPath && typeof verifyCurrentCheckout === "function";
     const hostCwd = targetMode === "read-only" ? projectRoot : target;
+    const targetValid = targetMode === "read-only" ? target === "/workspace" &&
+      (!hostAccess || typeof hostCwd === "string" && path.isAbsolute(hostCwd)) : isolatedTargetValid || directTargetValid;
+    if (!proof) throw staleSession("runtime-unavailable");
+    if (!targetValid) throw staleSession("target-changed");
+    if (selection?.runtimeRevision !== proof.runtimeRevision) throw staleSession("runtime-changed");
+    if (chosen === null) throw staleSession("model-unavailable");
+    if (selection.catalogRevision !== catalog.catalogRevision) throw staleSession("catalog-changed");
+    if (!chosen.effortOptions.some(option => option.id === selection.effortId)) throw staleSession("effort-unavailable");
+    if (!(resumeSessionId === null ? !sessions.has(childId) : await retireClosedSession(childId)))
+      throw staleSession("previous-session-open");
+    return { proof, chosen, hostAccess, hostCwd, directTargetValid };
+  }
+
+  // Nothing has been started yet, so a refused resume says so to the host.
+  async function admitOpen(options) {
+    try { return await admitSession(options); }
+    catch (error) {
+      if (options.sessionId != null && error instanceof Error) beforeTransportRefusal(error);
+      throw error;
+    }
+  }
+
+  async function openSession({ childId, sessionId: resumeSessionId = null, priorChildId = null, projectRoot = null, parentTaskId, targetMode, target, worktree,
+    checkoutWriterProof = null, verifyCurrentCheckout = null, relocatedWorkspace = null, selection, onProgress, onOutputChunk,
+    onPromptResponse = null, diagnostics = null, trustedHost = null, writerScopeAuthority = null, assignment = null,
+    browser = false }) {
+    if (resumeSessionId !== null && (typeof resumeSessionId !== 'string' || !resumeSessionId)) throw Error('Antigravity resume requires a prior sessionId');
+    const { proof, chosen, hostAccess, hostCwd, directTargetValid } = await admitOpen({ childId,
+      sessionId: resumeSessionId, projectRoot, targetMode, target, worktree, checkoutWriterProof,
+      verifyCurrentCheckout, selection, trustedHost });
     if (relocatedWorkspace !== null) {
       if (resumeSessionId === null || !hostAccess || targetMode !== "isolated-worktree" ||
           typeof relocatedWorkspace !== "object" || Array.isArray(relocatedWorkspace) ||
@@ -1017,15 +1065,6 @@ export async function createAgyReadOnlyAdapter({ featureDir, coreDir = path.join
         throw Object.assign(new Error("Antigravity adapter cannot prove relocated cwd on session/resume"),
           { code: "ACP_RELOCATED_CWD_UNPROVEN", beforeContact: true });
       }
-    }
-    const targetValid = targetMode === "read-only" ? target === "/workspace" &&
-      (!hostAccess || typeof hostCwd === "string" && path.isAbsolute(hostCwd)) : isolatedTargetValid || directTargetValid;
-    if (!proof || !["read-only", "isolated-worktree", "current-branch"].includes(targetMode) ||
-        !targetValid || sessions.has(childId) ||
-        chosen === null || selection?.catalogRevision !== catalog.catalogRevision ||
-        selection?.runtimeRevision !== proof.runtimeRevision ||
-        !chosen.effortOptions.some(option => option.id === selection?.effortId)) {
-      throw new Error("Antigravity selection, target, or runtime is stale");
     }
     let hostTargetIdentity = null;
     if (hostAccess) {
@@ -1598,7 +1637,8 @@ export async function createAgyReadOnlyAdapter({ featureDir, coreDir = path.join
     trustedHostTargetModes: typeof createTrustedHostTransport === "function"
       ? ["read-only", "isolated-worktree", "current-branch"] : [],
     readOnlyRole: runtimeRole, readinessCheck, discoverModelOptions, resolveTarget,
-    createSession, resumeSession, sendMessage, setSessionEffort, cancel, shutdown,
+    createSession, resumeSession: witnessResume(resumeSession), sendMessage, setSessionEffort, cancel, shutdown,
+    verifySessionAdmission: async options => { await admitSession(options); },
     ...(typeof inspectConfinedRestartCleanup === "function" ? {
       inspectConfinedRestartCleanup: request => sessions.has(request?.childId) ? false : inspectConfinedRestartCleanup(request),
     } : {}),

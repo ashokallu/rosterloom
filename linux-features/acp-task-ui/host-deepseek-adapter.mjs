@@ -9,7 +9,7 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 import { isDeepSeekSelectionId } from './host-deepseek-broker.mjs';
 import { deepSeekCustomModelId } from './host-deepseek-custom-providers.mjs';
 import { isTrustedHostSelection } from './host-trusted-host-access.mjs';
-import { beforeTransportRefusal, isBeforeTransportRefusal } from './host-catalog-lease.mjs';
+import { beforeTransportRefusal, isBeforeTransportRefusal, witnessLaunch, witnessResume } from './host-catalog-lease.mjs';
 import { createSessionEffortSetter } from './host-agent-config.mjs';
 
 const DEEPSEEK_PROVIDER = 'deepseek-official';
@@ -209,7 +209,7 @@ export async function createDeepSeekAdapter({ featureDir, coreDir = path.join(fe
   // owns their cleanup: shutdown reaps whatever is not yet confirmed empty.
   const hostTransports = new Set(), pendingHostLaunches = new Set();
   async function launchHostTransport(options, trustedHost) {
-    const pendingLaunch = Promise.resolve().then(() => createTrustedHostTransport({ ...options, trustedHost }));
+    const pendingLaunch = Promise.resolve().then(() => witnessLaunch(createTrustedHostTransport)({ ...options, trustedHost }));
     pendingHostLaunches.add(pendingLaunch);
     let launched;
     try { launched = await pendingLaunch; } finally { pendingHostLaunches.delete(pendingLaunch); }
@@ -244,10 +244,10 @@ export async function createDeepSeekAdapter({ featureDir, coreDir = path.join(fe
     const hostMode = trustedHost !== null;
     const launched = hostMode ? await launchHostTransport(options, trustedHost)
       : startupDiscoveryProof !== null && typeof runtime.createStartupDiscoveryTransport === 'function'
-        ? await runtime.createStartupDiscoveryTransport(startupDiscoveryProof)
+        ? await witnessLaunch(() => runtime.createStartupDiscoveryTransport(startupDiscoveryProof))()
         : sessionRuntimeProof !== null && typeof runtime.createConfinedTransportWithProof === 'function'
-          ? await runtime.createConfinedTransportWithProof(options, sessionRuntimeProof)
-        : await runtime.createConfinedTransport(options);
+          ? await witnessLaunch(() => runtime.createConfinedTransportWithProof(options, sessionRuntimeProof))()
+        : await witnessLaunch(() => runtime.createConfinedTransport(options))();
     if (hostMode) {
       // A host launch never degrades: anything short of a started, host-capable
       // process is an error, and nothing here starts a confined process instead.
@@ -953,7 +953,7 @@ export async function createDeepSeekAdapter({ featureDir, coreDir = path.join(fe
       if (targetMode === 'current-branch' && path.isAbsolute(checkoutWriterProof?.checkoutPath ?? '')) return { target: checkoutWriterProof.checkoutPath };
       if (!['read-only', 'isolated-worktree'].includes(targetMode)) throw Error('DeepSeek target mode is unsupported');
       return { target: '/workspace' };
-    }, createSession, resumeSession, sendMessage, setSessionEffort, cancel, shutdown,
+    }, createSession, resumeSession: witnessResume(resumeSession), sendMessage, setSessionEffort, cancel, shutdown,
     // Observed only: the host compares the two before it sends a follow-up.
     sessionRuntime: async childId => {
       const session = sessions.get(childId);

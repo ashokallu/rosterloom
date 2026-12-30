@@ -5,6 +5,7 @@ import { mkdtemp, rm, writeFile, mkdir, symlink, link, readFile, rename, realpat
 import os from "node:os";
 import path from "node:path";
 import { test } from "node:test";
+import { isBeforeTransportRefusal } from './host-catalog-lease.mjs';
 import { AGY_PERMISSION_PROMPT_MODE, selectAgyModelAndEffort,
   agyIsolatedWorktreePermissionDecision, agyOwnerMcpPermissionDecision,
   createAgyWorktreePermissionController, createAgyReadOnlyAdapter as createAdapter,
@@ -1357,6 +1358,81 @@ test("Antigravity does not report a closed session when credential cleanup is un
   const retried = await adapter.cancel({ childId: 'cleanup-child', sessionId: session.sessionId, jobId: session.jobId });
   assert.equal(retried.reconciled, true);
   assert.equal((await adapter.shutdown()).confirmedEmpty, true);
+});
+
+test('AGY resumes a closed session once its late cleanup is proven, and never displaces an open one', async t => {
+  const calls = [], coreDir = await stagedCore(calls);
+  t.after(() => rm(coreDir, { recursive: true, force: true }));
+  let cleaned = false, reaps = 0;
+  const adapter = await createAgyReadOnlyAdapter({ featureDir: '/feature', coreDir,
+    verifyRuntime: async () => proof,
+    createLeasedTransport: async options => {
+      const value = lease(calls), reap = value.transport.reap;
+      if (options?.childId === 'critic') value.transport.reap = async () => {
+        reaps++;
+        return cleaned ? await reap() : { status: 'UNPROVEN', remainingMembers: 1 };
+      };
+      return value;
+    },
+    shutdownRuntime: async () => ({ confirmedEmpty: true }),
+    resolveReadOnlyTarget: async () => '/workspace',
+    runtimeRole: { roleId: AGY_ROLE_ID, runtimeRevision: REVISION } });
+  await adapter.discoverModelOptions();
+  const { catalogRevision } = await adapter.readinessCheck();
+  const options = { childId: 'critic', targetMode: 'read-only', target: '/workspace',
+    selection: { modelId: 'gemini-4-argon', effortId: 'high', catalogRevision, runtimeRevision: REVISION } };
+  const first = await adapter.createSession(options);
+  const resume = { ...options, sessionId: first.sessionId };
+  const stillOpen = error => error.staleReason === 'previous-session-open';
+  await assert.rejects(adapter.resumeSession(resume), stillOpen);
+  assert.equal(reaps, 0, 'an open session is never stopped by a resume');
+  assert.equal((await adapter.cancel({ childId: 'critic', sessionId: first.sessionId, jobId: first.jobId })).reconciled, false);
+  await assert.rejects(adapter.verifySessionAdmission(resume), stillOpen);
+  await assert.rejects(adapter.resumeSession(resume), stillOpen);
+  cleaned = true;
+  await assert.rejects(adapter.createSession(options), stillOpen);
+  await adapter.verifySessionAdmission(resume);
+  assert.equal((await adapter.resumeSession(resume)).resumed, true);
+  assert.equal((await adapter.shutdown()).confirmedEmpty, true);
+});
+
+test('AGY admission retries one failed runtime check and names each stale cause without launching', async t => {
+  const calls = [], coreDir = await stagedCore(calls);
+  t.after(() => rm(coreDir, { recursive: true, force: true }));
+  let cached = proof, fresh = proof, launches = 0;
+  const adapter = await createAgyReadOnlyAdapter({ featureDir: '/feature', coreDir,
+    verifyRuntime: async options => options?.fresh ? fresh : cached,
+    createLeasedTransport: async () => { launches++; return lease(calls); },
+    shutdownRuntime: async () => ({ confirmedEmpty: true }),
+    resolveReadOnlyTarget: async () => '/workspace',
+    runtimeRole: { roleId: AGY_ROLE_ID, runtimeRevision: REVISION } });
+  t.after(() => adapter.shutdown());
+  await adapter.discoverModelOptions();
+  const { catalogRevision } = await adapter.readinessCheck();
+  launches = 0;
+  const selection = { modelId: 'gemini-4-argon', effortId: 'high', catalogRevision, runtimeRevision: REVISION };
+  const admit = (change = {}, target = '/workspace') => adapter.verifySessionAdmission({ childId: 'critic',
+    sessionId: 'session-1', targetMode: 'read-only', target, selection: { ...selection, ...change } });
+  const stale = reason => error => error.staleReason === reason &&
+    /selection, target, or runtime is stale/.test(error.message);
+  const failed = { ...proof, eligible: false, runtimeIdentityVerified: false };
+  cached = failed;
+  await admit();
+  fresh = failed;
+  await assert.rejects(admit(), stale('runtime-unavailable'));
+  cached = fresh = { ...proof, runtimeRevision: '9'.repeat(64) };
+  await assert.rejects(admit(), stale('runtime-unavailable'));
+  cached = fresh = proof;
+  await assert.rejects(admit({ runtimeRevision: '9'.repeat(64) }), stale('runtime-changed'));
+  await assert.rejects(admit({ modelId: 'removed' }), stale('model-unavailable'));
+  // The same refusal raised by the open itself is branded as pre-transport.
+  await assert.rejects(adapter.resumeSession({ childId: 'critic', sessionId: 'session-1', targetMode: 'read-only',
+    target: '/workspace', selection: { ...selection, modelId: 'removed' } }), error =>
+    stale('model-unavailable')(error) && isBeforeTransportRefusal(error));
+  await assert.rejects(admit({ catalogRevision: '9'.repeat(64) }), stale('catalog-changed'));
+  await assert.rejects(admit({ effortId: 'removed' }), stale('effort-unavailable'));
+  await assert.rejects(admit({}, '/elsewhere'), stale('target-changed'));
+  assert.equal(launches, 0);
 });
 
 test("AGY forces fresh verification on discovery only, never on the open path", async (t) => {

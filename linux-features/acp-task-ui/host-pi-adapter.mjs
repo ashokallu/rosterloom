@@ -4,6 +4,7 @@ import { createHash, randomUUID } from "node:crypto";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
+import { witnessLaunch, witnessResume } from "./host-catalog-lease.mjs";
 import { acceptablePiSubscriptionCliVersion } from "./host-pi-runtime.mjs";
 import { launchPiTrustedHostInstance, PI_TRUSTED_HOST_ACCESS_MODE, PI_TRUSTED_HOST_TARGET_MODES,
   piTrustedHostCleanupComplete, piTrustedHostTurnCleanup, piUsageArtifactLocator } from "./host-pi-trusted-host.mjs";
@@ -529,7 +530,7 @@ export async function createPiReadOnlyAdapter(options = {}) {
       ({ instance, sessionCwd, hostAccess } = launched);
       unconfirmedHostChildren.add(childId);
     } else {
-      instance = await options.createConfinedInstance({ childId, ...(priorChildId ? { priorChildId } : {}), targetMode, worktree,
+      instance = await witnessLaunch(options.createConfinedInstance)({ childId, ...(priorChildId ? { priorChildId } : {}), targetMode, worktree,
         projectRoot: targetMode === 'isolated-worktree' ? worktree?.path : projectRoot,
         ...(directValid ? { checkoutWriterProof, verifyCurrentCheckout } : {}),
         ...(writerScopeAuthority === null ? {} : { writerScopeAuthority }),
@@ -852,7 +853,7 @@ export async function createPiReadOnlyAdapter(options = {}) {
   return Object.freeze({ kind: "pi", label: "Pi", resumeNeedsSessionHome: true, toolNetworkIsolation: true, readOnlyRole,
     trustedHost: hostRoute,
     trustedHostTargetModes: hostRoute ? [...PI_TRUSTED_HOST_TARGET_MODES] : [],
-    readinessCheck, discoverModelOptions, resolveTarget, createSession, resumeSession, loadSession, sendMessage, cancel, shutdown,
+    readinessCheck, discoverModelOptions, resolveTarget, createSession, resumeSession: witnessResume(resumeSession), loadSession: witnessResume(loadSession), sendMessage, cancel, shutdown,
     // Observed only: the host compares the two before it sends a follow-up.
     sessionRuntime: async childId => {
       const session = sessions.get(childId);
@@ -1092,6 +1093,6 @@ export async function createPiMultiReadOnlyAdapter({ featureDir, routes, readine
       if (!adapter) throw Error('Pi selected writer provider is unavailable');
       return adapter.resolveTarget(request);
     },
-    createSession, resumeSession, loadSession, sendMessage, cancel, shutdown,
+    createSession, resumeSession: witnessResume(resumeSession), loadSession: witnessResume(loadSession), sendMessage, cancel, shutdown,
     sessionRuntime: async childId => byChild.has(childId) ? byChild.get(childId).sessionRuntime(childId) : null });
 }

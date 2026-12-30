@@ -10,7 +10,7 @@ import { createInMemoryTransportPair } from "../../scripts/acp/in-memory-transpo
 import { ScriptedAgent } from "../../scripts/acp/lab/scripted-agent.mjs";
 import { rpcError } from "../../scripts/acp/protocol-v1.mjs";
 import { claudeProjectToolPermission, createClaudeReadOnlyAdapter } from "./host-claude-adapter.mjs";
-import { isBeforePromptWriteRefusal } from "./host-catalog-lease.mjs";
+import { isBeforePromptWriteRefusal, isBeforeTransportRefusal, witnessResume } from "./host-catalog-lease.mjs";
 import { openAgentOutputFolder, withAgentOutputFolder } from "./host-output-folder.mjs";
 import { assertBindingPersists } from "./child-task-binding.fixture.mjs";
 
@@ -1548,6 +1548,16 @@ test('Claude can resume a prior sessionId without a new session/new', async () =
     assert.equal(result.turnComplete, true);
     await assert.rejects(adapter.resumeSession({ childId: 'claude-resume-bad', sessionId: '',
       parentTaskId: 'fixture-parent', targetMode: 'read-only', target: '/workspace', selection }), /prior sessionId/);
+    const staleResume = { childId: 'claude-resume-stale', sessionId: 'saved-session', parentTaskId: 'fixture-parent', targetMode: 'read-only', target: '/workspace',
+      selection: { ...selection, runtimeRevision: 'f'.repeat(64) } };
+    // Refused before it asked for a transport, so the host may retry the claim.
+    await assert.rejects(adapter.resumeSession(staleResume), error => /runtime identity or read-only confinement changed/.test(error.message) &&
+      isBeforeTransportRefusal(error));
+    // Once an accepted resume asks for its transport, a later failure is not such a refusal.
+    await assert.rejects(witnessResume(async () => {
+      await adapter.resumeSession({ ...staleResume, selection: selection });
+      throw Error('after launch');
+    })(), error => error.message === 'after launch' && !isBeforeTransportRefusal(error));
   } finally { assert.equal((await adapter.shutdown()).confirmedEmpty, true); }
 });
 

@@ -738,6 +738,7 @@ export function classifyFailedTurnRecovery({
   sameBootBoundDrainProven = false,
   sameBootPriorOwnerGone = false,
   sameBootResumeAttemptDrainProven = false,
+  resumeNeverLaunchedProven = false,
   settledScopeDrainProven = false,
   resumeAttemptFence = null,
   retainedCleanupProven = false,
@@ -807,6 +808,9 @@ export function classifyFailedTurnRecovery({
     trustedScopeState.unreadable !== true && !trustedScopeState.hasBindingDigest &&
     trustedScopeState.resumeAttemptId === resumeAttemptId && trustedScopeState.drainedPriorBindingMatches === true,
   );
+  // The drained record is still the predecessor's: this attempt never launched.
+  const neverLaunched = Boolean(resumeNeverLaunchedProven && bindingOk && isResumeHold &&
+    (!isTrustedHost || (trustedScopeState?.state === 'drained' && trustedScopeState.bindingMatches === true)));
   const resumeScopeBoundLive = Boolean(
     isTrustedHost &&
     isResumeHold &&
@@ -891,7 +895,7 @@ export function classifyFailedTurnRecovery({
   );
   const scopeDrained = Boolean(
     isTrustedHost &&
-    (settledBoundScopeDrained || (isResumeHold ? resumeScopeDrained :
+    (settledBoundScopeDrained || (isResumeHold ? resumeScopeDrained || neverLaunched :
       (bindingOk
         ? (trustedScopeState?.exists === true &&
             ((trustedScopeState.bindingMatches === true &&
@@ -988,6 +992,7 @@ export function classifyFailedTurnRecovery({
     checkoutWriteEffectsUnreconciled: Boolean(checkoutWriteEffectsUnreconciled && !confinedRestartResumeProven),
   });
   const manualEligibleForRecon = Boolean(
+    neverLaunched ||
     isManualPromptFreeRecoveryFailure(diagnostic) ||
     confirmedDrainedPreDispatch ||
     unboundPrePrompt ||
@@ -1180,7 +1185,7 @@ export function classifyFailedTurnRecovery({
   if (cleanupProven) {
     const reconNeedsClose = child.status === 'reconciliation-required';
     const canActOnRecon = !reconNeedsClose || manualEligibleForRecon;
-    const resumeAttemptCarriedPrompt = Boolean(isResumeHold && child.resumeState.promptFree !== true);
+    const resumeAttemptCarriedPrompt = Boolean(isResumeHold && !neverLaunched && child.resumeState.promptFree !== true);
     const canResume = blocker === null && canActOnRecon && !child.outputReconciliation && !resumeAttemptCarriedPrompt;
     const canClose = reconNeedsClose && !hasSuccessor && !followUpQueueUncertain && !recovering && canActOnRecon &&
       !checkoutWriteEffectsUnreconciled;

@@ -187,6 +187,8 @@ async function openResponseEvidenceSession(t, { resume = false, configuredEffort
   const { createOpenCodeOauthReadOnlyAdapter } = await import(
     pathToFileURL(path.join(stage, "host-opencode-oauth-adapter.mjs")).href);
 
+  const { isBeforeTransportRefusal, witnessResume } = await import(
+    pathToFileURL(path.join(stage, "host-catalog-lease.mjs")).href);
   const childId = "oauth-response-evidence";
   const sessionId = "oauth-wire-binding";
   const providerId = "openai";
@@ -265,7 +267,12 @@ async function openResponseEvidenceSession(t, { resume = false, configuredEffort
   const responses = [];
   const retries = [];
   const selection = { modelId, effortId: configuredEffort ?? "default", runtimeRevision, catalogRevision };
-  const session = await (resume ? adapter.resumeSession : adapter.createSession)({
+  // Reports whether an accepted resume that then failed still counts as never launched.
+  const resumeThenFail = options => witnessResume(async () => {
+    const opened = await adapter.resumeSession(options);
+    throw Object.assign(Error("after launch"), { opened });
+  })().catch(error => { assert.equal(isBeforeTransportRefusal(error), false); return error.opened; });
+  const session = await (resume ? resumeThenFail : adapter.createSession)({
     childId, targetMode: "read-only", target: "/workspace",
     ...(resume ? { sessionId } : {}),
     selection,
@@ -278,7 +285,7 @@ async function openResponseEvidenceSession(t, { resume = false, configuredEffort
     resumeRetained: retained => adapter.resumeSession({
       targetMode: "read-only", target: "/workspace", ...retained,
     }),
-    catalogSelection: selection, transportStarts: () => transportStarts,
+    isBeforeTransportRefusal, catalogSelection: selection, transportStarts: () => transportStarts,
     send: () => adapter.sendMessage({ childId, sessionId, jobId: session.jobId, text: "Respond once." }),
     promptSent: promptSent.promise,
     update: (update) => receive({ jsonrpc: "2.0", method: "session/update", params: { sessionId, update } }),
@@ -439,9 +446,10 @@ test("OAuth opening leaves unobserved effort unset and holds a retained Step 5 t
   assert.equal(before.effortId, "high");
   await assert.rejects(fixture.resumeRetained({ childId, sessionId: before.binding.sessionId,
     selection: { modelId: before.modelId, effortId: before.effortId, catalogRevision: before.catalogRevision,
-      runtimeRevision: before.runtimeRevision } }), {
-    code: "SESSION_PREFLIGHT_REJECTED",
-    message: /selected model, effort, catalog, or route changed/,
+      runtimeRevision: before.runtimeRevision } }), error => {
+    assert.equal(error.code, "SESSION_PREFLIGHT_REJECTED");
+    assert.match(error.message, /selected model, effort, catalog, or route changed/);
+    return fixture.isBeforeTransportRefusal(error);
   });
   assert.deepEqual((await store.read({ childId })).child, before);
   assert.equal(fixture.transportStarts(), 1);
