@@ -771,7 +771,7 @@ test("a trusted Codex session names the owner's own history as its usage artifac
   }
 });
 
-test("a live trusted Codex session asks for update proof and stays on equality without evidence", async () => {
+test("a live trusted Codex session continues once with update proof and stays on equality without evidence", async () => {
   const { mkdirSync, mkdtempSync } = await import("node:fs");
   const { tmpdir } = await import("node:os");
   const ownerHome = mkdtempSync(path.join(tmpdir(), "codex-owner-home-"));
@@ -784,6 +784,7 @@ test("a live trusted Codex session asks for update proof and stays on equality w
     { id: "effort", name: "Effort", category: "thought_level", type: "select", currentValue: "low",
       options: [{ value: "low", name: "Low" }] },
   ];
+  const hostAgents = [];
   const makeTransport = mode => {
     const pair = createInMemoryTransportPair();
     pair.client.reap = async () => ({ status: "CONFIRMED_EMPTY" });
@@ -795,8 +796,14 @@ test("a live trusted Codex session asks for update proof and stays on equality w
       "session/new"(frame, helpers) { helpers.sendResult(frame.id,
         { sessionId: "codex-owner-session", configOptions: configOptions(mode) }); },
       "session/set_config_option"(frame, helpers) { helpers.sendResult(frame.id, { configOptions: configOptions(mode) }); },
+      "session/prompt"(frame, helpers) {
+        helpers.sendNotification("session/update", { sessionId: frame.params.sessionId,
+          update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "continued" } } });
+        helpers.sendResult(frame.id, { stopReason: "end_turn" });
+      },
       "session/close"(frame, helpers) { helpers.sendResult(frame.id, {}); },
     } });
+    if (mode === "agent-full-access") hostAgents.push(agent);
     return pair.client;
   };
   const digest = value => createHash("sha256").update(value).digest("hex");
@@ -833,9 +840,21 @@ test("a live trusted Codex session asks for update proof and stays on equality w
     installed = { runtimeRevision: updated, updateIdentity: evidence("two") };
     assert.deepEqual(await adapter.installedHostRuntime("proven"), { runtimeRevision: updated, updateIdentity: evidence("two") });
     assert.deepEqual(await adapter.sessionRuntime("unproven"), { launched: revision, installed: updated });
-    await assert.rejects(adapter.sendMessage({ childId: "proven", sessionId: child.sessionId, jobId: child.jobId, text: "continue",
-      verifyRuntimeUpdate: async (...observation) => { asked.push(observation); return false; } }), /runtime changed before prompt/u);
+    const prompts = () => hostAgents.map(agent => agent.received.filter(frame => frame.method === "session/prompt").length);
+    const continued = await adapter.sendMessage({ childId: "proven", sessionId: child.sessionId, jobId: child.jobId, text: "continue",
+      verifyRuntimeUpdate: async (...observation) => { asked.push(observation); return true; } });
+    assert.equal(continued.turnComplete, true);
+    assert.deepEqual(continued.messages.map(message => message.text), ["continued"]);
     assert.deepEqual(asked, [[updated, evidence("two")]]);
+    // Two host processes exist, one per child: no replacement was launched,
+    // and only the original one was prompted.
+    assert.deepEqual(prompts(), [1, 0]);
+    assert.equal(adapter.liveHostRuntime("proven").runtimeRevision, revision, "the launch runtime stays the anchor");
+    // One accepted update does not vouch for the next message.
+    await assert.rejects(adapter.sendMessage({ childId: "proven", sessionId: child.sessionId, jobId: continued.nextJobId, text: "again",
+      verifyRuntimeUpdate: async (...observation) => { asked.push(observation); return false; } }), /runtime changed before prompt/u);
+    assert.deepEqual(asked, [[updated, evidence("two")], [updated, evidence("two")]]);
+    assert.deepEqual(prompts(), [1, 0]);
   } finally {
     await adapter.shutdown();
   }

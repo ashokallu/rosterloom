@@ -1269,7 +1269,8 @@ export async function createAgyReadOnlyAdapter({ featureDir, coreDir = path.join
           !mode.options.some((option) => option.value === catalog.modeId)) {
         throw new Error("Antigravity did not advertise the discovered permission-prompt session mode");
       }
-      job = await core.setConfigOption(job.jobId, mode.id, catalog.modeId);
+      const modeId = catalog.modeId;
+      job = await core.setConfigOption(job.jobId, mode.id, modeId);
       const model = bounded(selector(job, { id: AGY_MODEL_CONFIG_ID, category: "model" }), 64);
       if (model === null || model.id !== catalog.modelConfigId ||
           !model.options.some((option) => option.value === selection.modelId)) {
@@ -1279,7 +1280,7 @@ export async function createAgyReadOnlyAdapter({ featureDir, coreDir = path.join
       job = selected.job;
       if (Object.hasOwn(chosen, "effortConfigId") && selected.effortConfigId !== chosen.effortConfigId)
         throw Error('Antigravity thinking-level selector changed since discovery');
-      if (!exactSelected(job, mode.id, catalog.modeId) ||
+      if (!exactSelected(job, mode.id, modeId) ||
           !exactSelected(job, model.id, selection.modelId)) {
         throw new Error("Antigravity did not confirm exact permission-prompt mode and model");
       }
@@ -1341,7 +1342,9 @@ export async function createAgyReadOnlyAdapter({ featureDir, coreDir = path.join
         // in-progress measurement read exactly the same artifact.
         usageArtifact,
         sessionId: job.sessionId, updates, outputLimit: typeof onOutputChunk === "function" ? 16 * 1024 * 1024 : MAX_OUTPUT_BYTES,
-        active: null, turnSettled: null, cancelIntent: false, modeConfigId: mode.id,
+        // The mode this session confirmed. The shared catalog is empty while
+        // models are rediscovered after an update, so it cannot be read later.
+        active: null, turnSettled: null, cancelIntent: false, modeConfigId: mode.id, modeId,
         modelConfigId: model.id, modelId: selection.modelId,
         effortConfigId: selected.effortConfigId, effectiveEffortId: selected.effectiveEffortId, completedTurns: 0 });
       return { sessionId: job.sessionId, jobId: job.jobId, connectionId, provider: "agy",
@@ -1418,7 +1421,7 @@ export async function createAgyReadOnlyAdapter({ featureDir, coreDir = path.join
         const effortMatches = session.effortConfigId === null
           ? thinkingSelector(observed) === null
           : exactSelected(observed, session.effortConfigId, session.promptEffort?.value ?? session.effectiveEffortId);
-        if (!exactSelected(observed, session.modeConfigId, catalog.modeId) ||
+        if (!exactSelected(observed, session.modeConfigId, session.modeId) ||
             !exactSelected(observed, session.modelConfigId, session.modelId) ||
             !effortMatches) {
           throw new Error("Antigravity mode, model or thinking level changed before prompt");

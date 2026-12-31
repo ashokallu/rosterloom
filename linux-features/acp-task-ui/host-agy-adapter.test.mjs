@@ -2093,6 +2093,79 @@ test('a confined Antigravity session continues past an update only on its own si
   await adapter.shutdown();
 });
 
+test('a live Antigravity session survives pending and failed model discovery after an update', async t => {
+  const calls = [], cores = [], prompts = [];
+  const coreDir = await stagedCore(calls);
+  t.after(() => rm(coreDir, { recursive: true, force: true }));
+  globalThis.__agyAdapterTestCore = () => {
+    const core = fakeCore(calls);
+    let turns = 0;
+    core.state = 'READY';
+    core.prompt = async (_jobId, text) => { prompts.push(text); return { outcome: 'SUCCEEDED', reason: 'END_TURN',
+      completeness: 'COMPLETE', admissible: true, stopReason: 'NORMAL_COMPLETION' }; };
+    core.continueSession = () => ({ jobId: `job-next-${++turns}`, sessionId: 'session-1' });
+    cores.push(core);
+    return core;
+  };
+  const digest = value => createHash('sha256').update(value).digest('hex');
+  const evidence = cli => ({ fixed: digest('fixed'), account: digest('sandbox'),
+    components: [{ name: 'cli', path: '/fixture/agy', slot: '/fixture/agy', owner: 1000, sha256: digest(cli) }] });
+  let installed = { runtimeRevision: REVISION, sandboxUpdateIdentity: evidence('one') };
+  const runtime = { featureDir: '/feature', coreDir, verifyRuntime: async () => ({ ...proof, ...installed }),
+    createLeasedTransport: async () => lease(calls) };
+  const probe = () => probeAgySessionOptions(runtime);
+  let discover = probe;
+  const adapter = await createAgyReadOnlyAdapter({ ...runtime, discoverCatalog: () => discover(),
+    shutdownRuntime: async () => ({ confirmedEmpty: true }), resolveReadOnlyTarget: async () => '/workspace',
+    runtimeRole: { roleId: AGY_ROLE_ID, runtimeRevision: REVISION } });
+  try {
+    await adapter.discoverModelOptions();
+    const ready = await adapter.readinessCheck();
+    const session = await adapter.createSession({ childId: 'live', targetMode: 'read-only', target: '/workspace',
+      selection: { modelId: 'gemini-4-argon', effortId: 'high',
+        catalogRevision: ready.catalogRevision, runtimeRevision: REVISION } });
+    const liveCore = cores.at(-1);
+    let jobId = session.jobId;
+    const send = async text => {
+      const result = await adapter.sendMessage({ childId: 'live', sessionId: session.sessionId, jobId, text,
+        verifyRuntimeUpdate: async revision => revision === installed.runtimeRevision });
+      assert.equal(result.turnComplete, true);
+      assert.equal(result.sessionClosed, false);
+      jobId = result.nextJobId;
+    };
+
+    installed = { runtimeRevision: digest('two'), sandboxUpdateIdentity: evidence('two') };
+    const entered = Promise.withResolvers(), gate = Promise.withResolvers();
+    discover = () => { entered.resolve(); return gate.promise; };
+    const refreshing = adapter.discoverModelOptions();
+    await entered.promise;
+    assert.equal((await adapter.readinessCheck()).eligible, false, 'the old catalog is gone');
+    await send('while discovery is pending');
+
+    const failed = assert.rejects(refreshing, /fixture discovery failed/u);
+    gate.reject(new Error('fixture discovery failed'));
+    await failed;
+    await send('after discovery failed');
+
+    discover = probe;
+    assert.equal((await adapter.discoverModelOptions()).refreshed, true);
+    await send('after discovery succeeded');
+    assert.deepEqual(prompts, ['while discovery is pending', 'after discovery failed', 'after discovery succeeded'],
+      'each message was prompted once');
+    assert.equal(adapter.liveHostRuntime('live').sessionId, session.sessionId);
+    assert.equal(adapter.liveHostRuntime('live').runtimeRevision, REVISION);
+
+    // The mode is still compared exactly when there is no catalog.
+    installed = { runtimeRevision: digest('three'), sandboxUpdateIdentity: evidence('three') };
+    assert.equal((await adapter.readinessCheck()).eligible, false);
+    await liveCore.setConfigOption(jobId, 'mode', 'yolo');
+    await assert.rejects(send('in another mode'), /mode, model or thinking level changed before prompt/u);
+    assert.equal(prompts.length, 3);
+  } finally {
+    await adapter.shutdown();
+  }
+});
+
 test('a confined Antigravity session is not prompted after its installed runtime changes', async t => {
   const calls = [], answered = [];
   const coreDir = await stagedCore(calls);

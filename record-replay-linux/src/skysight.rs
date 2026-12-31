@@ -3615,6 +3615,7 @@ mod tests {
                 can_send_development_input: false,
                 can_capture_screenshots: false,
                 screenshot_capture_status: ScreenshotCaptureStatus::Unavailable,
+                last_screenshot_capture: None,
                 recommended_next_step: "isolated test fixture".into(),
                 blockers: vec![],
                 warnings: vec![],

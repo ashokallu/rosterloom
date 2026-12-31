@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { spawn, spawnSync } from "node:child_process";
-import { existsSync } from "node:fs";
+import { existsSync, writeFileSync } from "node:fs";
 import { mkdir, mkdtemp, readFile, readlink, rm, stat, writeFile } from "node:fs/promises";
 import { homedir, tmpdir } from "node:os";
 import path from "node:path";
@@ -696,9 +696,9 @@ async function accountFixture(t) {
     cliVersion: "2.0.0", cliSha256: hash("cli"), commandSha256: hash("cli") };
   const sourceDigest = hash("source"), systemIdentityDigest = systemCodexIdentityDigest(system);
   const proof = { ...system, prerequisitesVerified: true, sourceDigest, systemIdentityDigest, runtimeRevision: hash("revision") };
-  const mint = () => createObservedCodexTrustedHostRuntimeDescriptor({ proof, system, home, systemEnv: {} });
+  const mint = (observed = system) => createObservedCodexTrustedHostRuntimeDescriptor({ proof, system: observed, home, systemEnv: {} });
   await writeFile(auth, account("account-one", "first"), { mode: 0o600 });
-  return { auth, account, mint };
+  return { auth, account, mint, system };
 }
 
 test("Codex keeps its launch identity when a refresh reads a half-written sign-in file", async t => {
@@ -712,6 +712,26 @@ test("Codex keeps its launch identity when a refresh reads a half-written sign-i
     await new Promise(resolve => setTimeout(resolve, 60));
     await writeFile(f.auth, renewed);
     assert.equal((await pending)?.runtimeDigest === before.runtimeDigest, true, "a token renewal is not drift");
+  }
+});
+
+test("Codex derives its launch anchor and live evidence from one reading of the sign-in file", async t => {
+  const f = await accountFixture(t);
+  const before = await f.mint();
+  assert.match(before.updateIdentity.account, /^[a-f0-9]{64}$/u);
+  // The package paths are read once to check the installation and next after
+  // the account, so the second read marks a change made between the two uses.
+  for (const changed of ["", '{"tokens":', f.account("account-two", "other")]) {
+    await writeFile(f.auth, f.account("account-one", "first"));
+    let reads = 0;
+    const minted = await f.mint(new Proxy(f.system, { get(target, key, receiver) {
+      if (key === "adapterPackage" && ++reads === 2) writeFileSync(f.auth, changed);
+      return Reflect.get(target, key, receiver);
+    } }));
+    assert.ok(reads >= 2, "the sign-in file changed while the descriptor was minted");
+    assert.equal(minted.updateAnchor === before.updateAnchor, true);
+    assert.equal(minted.updateIdentity?.account === before.updateIdentity.account, true);
+    assert.equal(minted.runtimeDigest === before.runtimeDigest, true);
   }
 });
 

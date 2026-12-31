@@ -55,7 +55,7 @@ keyboard input without a focus event. It follows the same single-dispatch path
 with an explicit monitoring warning. A no-fixed-focus session can still dispatch
 without that PointerRoot warning.
 
-The embedded backend incorporates Computer Use 0.7.77. Community pointer
+The embedded backend incorporates Computer Use 0.7.78. Community pointer
 actions use fresh window bounds, an exact target, and the input lease
 described above. Relative clicks and scrolls are measured from the target
 window's screenshot and checked against its current bounds. `get_app_state`
@@ -63,8 +63,10 @@ can report a `typing` summary for the observed accessibility tree, including
 the focused field or a single identifiable page field.
 
 Use `get_app_state` with `visible_only=true` to limit web content to
-on-screen controls and headings plus text fields. Read the screenshot for
-page text. When Chromium or Electron exposes only its window frame,
+on-screen controls and headings plus text fields. Buttons with the AT-SPI
+role `push button menu` are left out because the query cannot ask for them.
+Read the screenshot for page text. When Chromium or Electron exposes only
+its window frame,
 `wake_page=true` asks for page accessibility. This remains enabled until
 the application exits and may slow pages with frequent updates. Without
 page evidence, the browser's typing target is omitted to avoid suggesting
@@ -87,14 +89,17 @@ Explicit `x/y` clicks use screenshot capture pixels by default. On KWin Wayland,
 
 The standalone upstream backend also offers optional Hyprland background
 features. Community input continues to require the task, lease, and focus
-controls described in the feature guide.
+controls described in the feature guide. The focused Hyprland window is the
+one `hyprctl activewindow` names. With none, for example on an empty
+workspace, `get_app_state` and `screenshot` with `raise_window: false` refuse
+a window's picture outside Hyprland background mode.
 
-MCP discovery probes are supported before initialization, including metadata-bearing discovery requests. Agent activity appears through the native GNOME indicator or the Wayland overlay helper. Captures hide the indicator before reading the screen. Portal captures clean new Pictures files and preserve existing images. Set `CODEX_COMPUTER_USE_INDICATOR=0` to disable action indicators; capture exclusion remains active. `CODEX_COMPUTER_USE_AGENT_NAME` (standalone alias `COMPUTER_USE_LINUX_AGENT_NAME`) overrides the agent name the indicator shows. GNOME extension version 3 supports Shell 45 through 51. Existing Shell sessions need a logout and login to load refreshed extension files.
+MCP discovery probes are supported before initialization, including metadata-bearing discovery requests. Agent activity appears through the native GNOME indicator or the Wayland overlay helper. Captures hide the indicator before reading the screen. Portal captures clean new Pictures files and preserve existing images. Set `CODEX_COMPUTER_USE_INDICATOR=0` to disable action indicators; capture exclusion remains active. `CODEX_COMPUTER_USE_AGENT_NAME` (standalone alias `COMPUTER_USE_LINUX_AGENT_NAME`) overrides the agent name the indicator shows. GNOME extension version 5 supports Shell 45 through 51. Existing Shell sessions need a logout and login to load refreshed extension files.
 
 
 ## Runtime Dependencies
 
-The Community backend is v0.7.53-community.1 and retains its native
+The Community backend is v0.7.78-community.1 and retains its native
 task/terminal plane, exact task identity and human-control lease gates. The
 upstream activity-indicator helper is staged alongside the backend and COSMIC
 helper; its presence does not grant desktop access or replace a native Resume
@@ -387,7 +392,10 @@ Since the v0.7.69 sync, the extension answers its `WindowControl` methods
 only for callers of the same user whose executable file name starts with
 `codex-computer-use-` (`codex-computer-use-linux`,
 `codex-computer-use-indicator`, `codex-computer-use-cosmic`). Other programs
-on the session bus, such as `gdbus`, get `AccessDenied`. The extension reads
+on the session bus, such as `gdbus`, get `AccessDenied`. The recorder of
+Record & Replay and Chronicle (`SkyLinuxComputerUseClient`,
+`codex-record-replay-linux`) may call only `ListWindows` and
+`CaptureScreenshot`. The extension reads
 the caller's executable from `/proc/PID/exe` and, where the bus passes a
 pidfd, checks that the pid was not reused. This is defense in depth: a process
 of the same user can still run or copy an allowed binary, so the Unix account

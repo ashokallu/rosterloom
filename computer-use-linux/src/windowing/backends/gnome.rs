@@ -253,7 +253,7 @@ pub fn probe_extension_screenshot() -> BackendProbe {
 }
 
 /// Calls ListWindows on the verified extension from this process. The
-/// extension serves only codex-computer-use executables, so the probe cannot
+/// extension checks the executable of its caller, so the probe cannot
 /// go through gdbus.
 fn probe_extension_method(destination: &str, method: &str) -> ProbeCheck {
     // The blocking client starts a runtime. Keep it off the Tokio thread

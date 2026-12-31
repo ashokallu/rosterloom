@@ -67,6 +67,33 @@ test("every role's current-branch send still requires a valid bound intent", asy
   }
 });
 
+test("a current-branch role resume without a message reaches the host without an intent", async () => {
+  const attempt = async args => {
+    const { connection, request } = fixture();
+    request.params.arguments = { target_mode: "current-branch", council_role: "workhorse", resume_child_id: "saved", ...args };
+    const seen = [];
+    const result = await coreIngress(connection, request, (_bound, sent) => {
+      seen.push(sent);
+      return { ok: false, error: "Host still verifies grant, checkout and saved scope" };
+    });
+    assert.equal(result.success, false);
+    return { seen, code: failureBody(result).code };
+  };
+  for (const args of [{}, { message: "" }, { message: "  " }]) {
+    const { seen } = await attempt(args);
+    assert.equal(seen.length, 1);
+    assert.equal(seen[0].resume_child_id, "saved");
+    assert.equal(seen[0].intent_id, undefined, "the transport invents no intent");
+  }
+  // Anything that could send a prompt, or names a bad intent, is still refused.
+  for (const args of [{ message: "work" }, { message: 7 }, { intent_id: "not valid" },
+    { resume_child_id: undefined }, { resume_child_id: undefined, child_id: "live", message: "" }]) {
+    const { seen, code } = await attempt(args);
+    assert.equal(seen.length, 0);
+    assert.equal(code, "intent_id_required");
+  }
+});
+
 test("child-bound omitted-mode follow-ups enter native origin without trusting the child argument", async () => {
   for (const field of ['child_id', 'reopen_child_id', 'resume_child_id']) for (const mode of [undefined, 'read-only']) {
     const { connection, request } = fixture();

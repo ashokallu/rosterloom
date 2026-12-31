@@ -304,6 +304,10 @@ artificial cap on the agent's substantive response.
 
 ## Direct ACP execution details
 
+For a session lifecycle or timing task, use the current grant and tool results;
+a checkout revision or source inventory is not needed unless the owner asks
+for source-bound evidence or the actual task depends on it.
+
 Use the original intent and receipt to reconcile a send. Empty output, an idle
 CPU, a slow response, or an unreadable result does not prove a prompt was not
 delivered. Do not send the same assignment again under a fresh intent on that

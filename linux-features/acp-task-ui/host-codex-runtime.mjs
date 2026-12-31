@@ -356,26 +356,42 @@ async function codexAccountDigest(auth) {
   return null;
 }
 
+const codexPackageEntries = system => [system.adapterPackage, system.adapter, system.command,
+  system.cli, ...(system.codeModeHost ? [system.codeModeHost] : [])];
+
+// One reading of the signed-in account and the package owners. A launch
+// descriptor derives its launch anchor and its live-session evidence from the
+// same reading, so a sign-in file that changes in between cannot split them.
+// The account is undefined while unreadable; owners are null when unproven.
+async function readCodexInstallation(system, home) {
+  let auth = null, account = null, owners = null;
+  try {
+    auth = path.join(home, '.codex/auth.json');
+    account = await codexAccountDigest(auth);
+    if (account) owners = new Map(await Promise.all(codexPackageEntries(system).map(async entry => {
+      const info = await lstat(entry);
+      if (entry === system.adapterPackage ? !info.isDirectory() : !info.isFile())
+        throw new Error('Codex installation changed');
+      return [entry, info.uid];
+    })));
+  } catch { /* unproven */ }
+  return { auth, account, owners };
+}
+
 // The CLI package owns its wrapper, native binary and optional Code Mode
 // host. An update may replace these and the ACP package in their existing
 // locations. Bind only a stable non-secret account digest, never volatile file
 // stat metadata that changes on routine OAuth token refresh. Null cannot follow
 // an update; undefined means the account could not be read at all.
-async function codexLaunchUpdateAnchor(system, { home, sourceDigest }) {
+function codexLaunchUpdateAnchor(system, { sourceDigest, installation }) {
   const version = /^\d+\.\d+\.\d+(?:[-+][A-Za-z0-9.-]+)?$/;
   if (!version.test(system.cliVersion) || !version.test(system.adapterVersion) ||
       !SHA256.test(sourceDigest)) return null;
+  const { auth, account: accountDigest, owners } = installation;
+  if (!accountDigest) return accountDigest;
+  if (owners === null) return null;
   try {
-    const auth = path.join(home, '.codex/auth.json');
-    const accountDigest = await codexAccountDigest(auth);
-    if (!accountDigest) return accountDigest;
-    const locations = await Promise.all([system.adapterPackage, system.adapter, system.command,
-      system.cli, ...(system.codeModeHost ? [system.codeModeHost] : [])].map(async entry => {
-      const info = await lstat(entry);
-      if (entry === system.adapterPackage ? !info.isDirectory() : !info.isFile())
-        throw new Error('Codex installation changed');
-      return [entry, info.uid];
-    }));
+    const locations = codexPackageEntries(system).map(entry => [entry, owners.get(entry)]);
     return systemCodexIdentityDigest({
       sourceDigest, root: system.root, locations,
       node: system.node, nodeSha256: system.nodeSha256, nodeVersion: system.nodeVersion,
@@ -389,22 +405,17 @@ async function codexLaunchUpdateAnchor(system, { home, sourceDigest }) {
 // Evidence for a session already live on this installation: the same account
 // digest and inputs as the launch anchor, with each package file named as a
 // component. Null when any of it is missing, which continues nothing.
-export async function codexUpdateIdentity(system, { home, sourceDigest }) {
+export async function codexUpdateIdentity(system, { home, sourceDigest, installation = null }) {
   if (!system || !SHA256.test(sourceDigest ?? "") || packageUpdateEvidence(system) === null) return null;
   try {
-    const auth = path.join(home, '.codex/auth.json');
-    const account = await codexAccountDigest(auth);
-    if (!account) return null;
+    const { auth, account, owners } = installation ?? await readCodexInstallation(system, home);
+    if (!account || owners === null) return null;
     const files = [["adapter-package", system.adapterPackage, system.adapterTreeSha256],
       ["adapter", system.adapter, system.adapterSha256], ["cli", system.cli, system.cliSha256],
       ...(system.command === system.cli ? [] : [["command", system.command, system.commandSha256]]),
       ...(system.codeModeHost ? [["code-mode-host", system.codeModeHost, system.codeModeHostSha256]] : [])];
-    const components = await Promise.all(files.map(async ([name, file, sha256]) => {
-      const info = await lstat(file);
-      if (name === "adapter-package" ? !info.isDirectory() : !info.isFile())
-        throw new Error('Codex installation changed');
-      return { name, path: file, slot: file, owner: info.uid, sha256 };
-    }));
+    const components = files.map(([name, file, sha256]) =>
+      ({ name, path: file, slot: file, owner: owners.get(file), sha256 }));
     return normalizeRuntimeUpdateIdentity({ account, components,
       fixed: createHash('sha256').update(JSON.stringify({ sourceDigest, auth, root: system.root,
         node: system.node, nodeSha256: system.nodeSha256, nodeVersion: system.nodeVersion,
@@ -417,12 +428,13 @@ export async function codexUpdateIdentity(system, { home, sourceDigest }) {
 // a host launch descriptor. Runtime files are still the user's installation.
 export async function createObservedCodexTrustedHostRuntimeDescriptor({ proof, system, home, systemEnv }) {
   if (systemCodexIdentityDigest(system) !== proof.systemIdentityDigest) return null;
-  const updateAnchor = await codexLaunchUpdateAnchor(system, { home, sourceDigest: proof.sourceDigest });
+  const installation = await readCodexInstallation(system, home);
+  const updateAnchor = codexLaunchUpdateAnchor(system, { sourceDigest: proof.sourceDigest, installation });
   // Minting without the account would look like a different launch and end
   // approvals for nothing. The registered route stays until the next refresh.
   if (updateAnchor === undefined) return null;
   const updateIdentity = updateAnchor === null ? null
-    : await codexUpdateIdentity(system, { home, sourceDigest: proof.sourceDigest });
+    : await codexUpdateIdentity(system, { home, sourceDigest: proof.sourceDigest, installation });
   return codexDescriptor({ proof, files: { ...system, codex: system.cli }, home, systemEnv }, updateAnchor, updateIdentity);
 }
 

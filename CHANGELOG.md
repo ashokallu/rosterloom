@@ -6,6 +6,23 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
 
 ## [Unreleased]
 
+- `community-profile-isolation` no longer breaks Node REPL and Computer Use,
+  which start its CLI wrapper without `CODEX_LINUX_APP_DIR`. The wrapper then
+  uses the app directory it is staged in (#1795).
+- The `global-dictation` and `pet-overlay` helpers use zbus 5.19.2, like the
+  workspace. It fixes RUSTSEC-2026-0724 and RUSTSEC-2026-0740, and zvariant
+  5.15.2 fixes RUSTSEC-2026-0741.
+- Sync Computer Use 0.7.78. On Hyprland, `get_app_state` returned a crop of
+  the wallpaper as a hidden window's screenshot when no window had the focus,
+  for example on an empty workspace. No window counts as focused then, and the
+  picture is refused, also of a window that is still visible. Hyprland
+  background mode captures the window itself. zbus 5.19.2 in the workspace fixes
+  RUSTSEC-2026-0724, where a D-Bus message with an unknown header field could
+  cut the server off from the bus.
+- Computer Use: `wake_page` has one time limit for the whole step, so an app that
+  does not answer no longer uses up the time for the tree, and a window that did
+  not take the request is asked again on the next call. The
+  `visible_only` description names the buttons it leaves out.
 - Sync Computer Use 0.7.77, which fixes two cases where `get_app_state` returned
   windows the caller did not ask for (GHSA-jg8m-8268-jxh7,
   GHSA-wq3v-frg5-rjq7). A window target of a GTK 4 app leaves out the app's
@@ -60,6 +77,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
 - `community-features-in-gui-settings` native package hooks read the packaged
   catalog from `resources/webview.asar`, where the official package now ships
   the renderer, instead of `resources/app.asar`.
+- Record & Replay and Chronicle can list windows and take screenshots through
+  the Codex GNOME extension again. Since the 0.7.69 sync it refused their
+  recorder with `AccessDenied`. The recorder gets only these two methods. Run
+  `setup_window_targeting`, then log out and back in, to load the changed
+  extension ([#1796](https://github.com/ilysenko/codex-desktop-linux/issues/1796)).
 - Synchronize the embedded Computer Use backend through standalone v0.7.66.
   MCP initialization reports 0.7.66-community.1. Screenshots come from `grim` ahead of the DBus routes on a
   Wayland session whose compositor implements wlr-screencopy (Sway, Hyprland,

@@ -807,7 +807,7 @@ desktops, dependencies, permissions, and troubleshooting.
 ## Supported operations
 
 The embedded backend incorporates changes from standalone computer-use-linux
-v0.7.77 and applies the Community input controls described above. GNOME scaled
+v0.7.78 and applies the Community input controls described above. GNOME scaled
 pointer sessions use portal EIS regions when available and retain the legacy
 route when negotiation fails. Selkies containers can configure `PIXELFLUX_CU`
 and `PIXELFLUX_CU_TOKEN` for screenshot capture. Pixelflux is capture-only in

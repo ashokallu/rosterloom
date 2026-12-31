@@ -197,18 +197,23 @@ catalog-only changes are unaffected by this rule.
 
 An open session also needs evidence that its account is unchanged. Claude Code
 supplies it for host-access and sandboxed sessions. Antigravity supplies it for
-host access, and only while its private sign-in file has not been replaced; a
-token refresh replaces that file too, and the session then has to be started
-again. Other adapters supply no such evidence yet: Codex, OpenCode, Pi, Grok
-Build, Muse, MiniMax Code, MiMo, DeepSeek, Qwen and Mistral Vibe, plus sandboxed
-Antigravity. For them the host compares the runtime a session was launched from
-with the installed one before each follow-up. A different or unverifiable
-runtime refuses the follow-up before anything is sent, and the session cannot
-continue until that exact runtime is installed again; start a new session
-instead. The adapter repeats the comparison before it prompts, except for
-OpenCode host access, where only the host checks. Some adapters reuse a
-successful check for up to 30 seconds, so an update inside that window is
-noticed by the first check after it.
+both too, judging the host and sandbox sign-ins separately. Its evidence
+survives a token refresh while the refresh token and the other sign-in fields
+stay the same; a new sign-in ends it. A sign-in file without a readable refresh
+token proves only that it was not replaced, so replacing it ends continuation.
+Codex supplies evidence for host-access sessions when its account and
+installation can be verified at launch.
+
+Other adapters supply no such evidence yet: OpenCode, Pi, Grok Build, Muse,
+MiniMax Code, MiMo, DeepSeek, Qwen and Mistral Vibe, plus sandboxed Codex. For
+them, and for any session started without evidence, the host compares the
+runtime a session was launched from with the installed one before each
+follow-up. A different or unverifiable runtime refuses the follow-up before
+anything is sent, and the session cannot continue until that exact runtime is
+installed again; start a new session instead. The adapter repeats the
+comparison before it prompts, except for OpenCode host access, where only the
+host checks. Some adapters reuse a successful check for up to 30 seconds, so an
+update inside that window is noticed by the first check after it.
 
 ## Production Council Mode
 

@@ -9646,7 +9646,9 @@ struct GetAppStateParams {
     /// Below a web page, read only the controls and headings that are on screen,
     /// and its text fields (default false). A field that is not on screen lacks
     /// the showing state. Much faster on a long page. Page text is left out:
-    /// take it from the screenshot, or read the tree without this.
+    /// take it from the screenshot, or read the tree without this. So are
+    /// buttons with the AT-SPI role push button menu, which the query cannot
+    /// ask for.
     #[serde(default)]
     visible_only: Option<bool>,
     /// Chrome, Chromium and Electron windows may show only an empty shell. Set
@@ -34171,6 +34173,7 @@ case "$1" in
     printf '[{"address":"0x1","title":"Background","pid":%s,"at":[0,0],"size":[16,12],"monitor":0,"focusHistoryID":1},{"address":"0x2","title":"Foreground","pid":%s,"at":[8,8],"size":[32,24],"monitor":0,"focusHistoryID":0}]\n' "$CUL_POST_ACTION_WINDOW_PID" "$CUL_POST_ACTION_WINDOW_PID"
     ;;
   monitors) echo '[{"id":0,"x":0,"y":0,"scale":1}]' ;;
+  activewindow) echo '{"address":"0x2"}' ;;
   *) exit 1 ;;
 esac
 "#,

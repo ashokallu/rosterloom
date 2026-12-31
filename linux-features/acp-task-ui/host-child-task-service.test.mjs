@@ -7226,6 +7226,9 @@ test("a sandboxed session follows an installed update only with its own unchange
   }
   assert.equal(f.prompts.length, prompts);
   installed = update("own");
+  // A model refresh that fails after the update does not cost the open session.
+  assert.equal((await f.host.refreshAgentModels({ kind: agentConfig.kind })).ok, false);
+  assert.equal(f.prompts.length, prompts);
   const continued = await follow();
   assert.equal(continued.ok, true, continued.error);
   assert.equal(f.prompts.length, prompts + 1);
