@@ -2890,7 +2890,8 @@ test('queued follow-up drained while reconciliation-required gets not-dispatched
 });
 
 for (const [targetMode, next] of [['isolated-worktree', 'resume'], ['current-branch', 'resume'],
-  ['isolated-worktree', 'replacement'], ['current-branch', 'replacement'], ['isolated-worktree', 'changed checkout']]) {
+  ['isolated-worktree', 'replacement'], ['current-branch', 'replacement'], ['isolated-worktree', 'changed checkout'],
+  ['isolated-worktree', 'prompted dispatch resume'], ['current-branch', 'prompted dispatch resume']]) {
   test(`a closed AGY ${targetMode} writer keeps its write scope for ${next} after a refused resume`, async t => {
     let refuse = false;
     const f = await setupIsolatedWriterSessionFixture(t, { targetMode, confirmCancel: true,
@@ -2928,7 +2929,10 @@ for (const [targetMode, next] of [['isolated-worktree', 'resume'], ['current-bra
     refuse = false;
     if (next === 'changed checkout') await writeFile(path.join(before.worktree.path, 'src/index.js'), 'export const late = true;\n');
     await f.commitTurn('turn-next');
-    const continued = await f.callChatAcp('turn-next', 'call-next', next === 'resume'
+    const prompted = next === 'prompted dispatch resume';
+    const promptedResume = { resume_child_id: childId, message: 'Go on. '.repeat(95), completion: 'dispatch',
+      intent_id: 'closed_writer_prompted' };
+    const continued = await f.callChatAcp('turn-next', 'call-next', prompted ? promptedResume : next === 'resume'
       ? { resume_child_id: childId, message: '' }
       : { ...writer, reopen_child_id: childId, intent_id: 'intent_replacement', message: 'Go on' });
     if (next === 'changed checkout') {
@@ -2938,9 +2942,17 @@ for (const [targetMode, next] of [['isolated-worktree', 'resume'], ['current-bra
       return;
     }
     assert.equal(continued.raw.success, true, continued.raw.contentItems[0].text);
-    assert.equal(continued.json.childId === childId, next === 'resume');
-    assert.equal(f.stats().resumes, next === 'resume' ? 1 : 0);
+    assert.equal(continued.json.childId === childId, prompted || next === 'resume');
+    assert.equal(f.stats().resumes, prompted || next === 'resume' ? 1 : 0);
     assert.equal(f.stats().prompts, next === 'resume' ? 1 : 2);
+    if (!prompted) return;
+    assert.notEqual(continued.json.completion, 'dispatch', 'a writer is never acknowledged early');
+    // The same intent is the same send, whichever completion the retry names.
+    for (const completion of ['dispatch', 'settled']) {
+      await f.callChatAcp('turn-next', `call-retry-${completion}`, { ...promptedResume, completion });
+      assert.equal(f.stats().prompts, 2);
+      assert.equal(f.stats().resumes, 1);
+    }
   });
 }
 

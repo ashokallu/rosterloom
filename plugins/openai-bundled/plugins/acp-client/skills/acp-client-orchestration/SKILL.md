@@ -75,8 +75,11 @@ work that needs deeper investigation or independent review.
   is clear, send `child_id` with `session_effort_id` and the follow-up. Reuse the
   same session when only its reasoning effort needs to change. Normally,
   omitting the override uses the selected starting effort.
-- **Resume without a prompt.** Use `resume_child_id`, `message: ""` and
-  `session_effort_id` to set an allowed effort on the saved session. A confirmed
+- **Resume without a prompt.** Use `resume_child_id` and omit `message` or pass
+  `""`. Add `session_effort_id` only to set an allowed effort on the saved
+  session. Omit `completion`, `intent_id` and `write_scope`; nothing is sent, so
+  there is no prompt receipt to wait for. Send the follow-up separately with
+  `child_id`. A writable send always settles, even if it names `dispatch`. A confirmed
   resume choice carries into its next prompt while the grant and binding are
   current.
 

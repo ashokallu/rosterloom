@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import assert from "node:assert/strict";
 import { AGY_TESTED_CLI_VERSION } from "./host-agy-candidate.mjs";
 import { spawn } from "node:child_process";
@@ -2056,6 +2057,42 @@ test("AGY sidecar relocated cwd verifier proves relocated session/resume only wi
   }
 });
 
+test('a confined Antigravity session continues past an update only on its own sign-in evidence', async t => {
+  const calls = [], asked = [], answered = [];
+  const coreDir = await stagedCore(calls);
+  t.after(() => rm(coreDir, { recursive: true, force: true }));
+  const digest = value => createHash('sha256').update(value).digest('hex');
+  const evidence = (account, cli) => ({ fixed: digest('fixed'), account: digest(account),
+    components: [{ name: 'cli', path: '/fixture/agy', slot: '/fixture/agy', owner: 1000, sha256: digest(cli) }] });
+  let installed = { runtimeRevision: REVISION, updateIdentity: evidence('host', 'one'), sandboxUpdateIdentity: evidence('sandbox', 'one') };
+  const adapter = await createAgyReadOnlyAdapter({ featureDir: '/feature', coreDir,
+    verifyRuntime: async () => ({ ...proof, ...installed }), createLeasedTransport: async () => lease(calls),
+    shutdownRuntime: async () => ({ confirmedEmpty: true }), resolveReadOnlyTarget: async () => '/workspace',
+    runtimeRole: { roleId: AGY_ROLE_ID, runtimeRevision: REVISION } });
+  await adapter.discoverModelOptions();
+  const ready = await adapter.readinessCheck();
+  assert.deepEqual(ready.sandboxUpdateIdentity, installed.sandboxUpdateIdentity);
+  const start = childId => adapter.createSession({ childId, targetMode: 'read-only', target: '/workspace',
+    onPromptResponse: value => answered.push(value), selection: { modelId: 'gemini-4-argon', effortId: 'high',
+      catalogRevision: ready.catalogRevision, runtimeRevision: REVISION } });
+  const sessions = { confined: await start('confined'), refused: await start('refused') };
+  const live = adapter.liveHostRuntime('confined');
+  assert.equal(live.hostAccess, false);
+  assert.equal(live.routeId, null);
+  assert.deepEqual(live.updateIdentity, installed.sandboxUpdateIdentity);
+  installed = { runtimeRevision: digest('two'), updateIdentity: evidence('host', 'two'), sandboxUpdateIdentity: evidence('sandbox', 'two') };
+  assert.deepEqual(await adapter.installedHostRuntime('confined'),
+    { runtimeRevision: installed.runtimeRevision, updateIdentity: installed.sandboxUpdateIdentity });
+  const send = (childId, allow) => adapter.sendMessage({ childId, sessionId: sessions[childId].sessionId,
+    jobId: sessions[childId].jobId, text: 'continue', verifyRuntimeUpdate: async (revision, identity) => { asked.push([revision, identity]); return allow; } });
+  await send('confined', true);
+  assert.equal(answered.length, 1, 'the proven update was prompted');
+  await assert.rejects(() => send('refused', false), /runtime changed before prompt/u);
+  assert.equal(answered.length, 1);
+  assert.deepEqual(asked, Array(2).fill([installed.runtimeRevision, installed.sandboxUpdateIdentity]));
+  await adapter.shutdown();
+});
+
 test('a confined Antigravity session is not prompted after its installed runtime changes', async t => {
   const calls = [], answered = [];
   const coreDir = await stagedCore(calls);
@@ -2070,7 +2107,7 @@ test('a confined Antigravity session is not prompted after its installed runtime
   const session = await adapter.createSession({ childId: 'drift', targetMode: 'read-only', target: '/workspace',
     onPromptResponse: value => answered.push(value), selection: { modelId: 'gemini-4-argon', effortId: 'high',
       catalogRevision: ready.catalogRevision, runtimeRevision: REVISION } });
-  assert.equal(adapter.liveHostRuntime('drift'), null, 'a confined session carries no update evidence');
+  assert.equal(adapter.liveHostRuntime('drift'), null, 'a confined session without update evidence continues only on equality');
   await assertRuntimeChangeStopsSession(adapter, { childId: 'drift', ...session }, {
     change: changed => { runtimeRevision = changed; }, prompts: () => answered.length });
   await adapter.shutdown();

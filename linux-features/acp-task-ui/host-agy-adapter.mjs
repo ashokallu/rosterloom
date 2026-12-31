@@ -917,6 +917,10 @@ export async function createAgyReadOnlyAdapter({ featureDir, coreDir = path.join
   const verifiedProof = (proof) => proof && proof.eligible && proof.runtimeIdentityVerified === true &&
     proof.confinementVerified === true && /^[a-f0-9]{64}$/.test(proof.runtimeRevision ?? '') ? proof : null;
 
+  // Sandboxed and host-access sessions use separate sign-ins.
+  const updateEvidence = (proof, hostAccess) =>
+    (hostAccess ? proof.updateIdentity : proof.sandboxUpdateIdentity) ?? null;
+
   async function runtimeProof({ fresh, acceptChanged = false, hostAccess = null, observeOnly = false }) {
     const observed = await verifyRuntime({ fresh });
     if (hostAccess !== null && observed?.cliPath && observed.runtimeIdentityVerified && observed.confinementVerified &&
@@ -971,6 +975,7 @@ export async function createAgyReadOnlyAdapter({ featureDir, coreDir = path.join
       expectedCliVersion: usingCli ? AGY_TESTED_CLI_VERSION : null, installedCliVersion: proof?.cliVersion ?? null,
       runtimeIdentityVerified: proof !== null, confinementVerified: proof !== null,
       runtimeRevision: proof?.runtimeRevision ?? null, updateIdentity: proof?.updateIdentity ?? null,
+      sandboxUpdateIdentity: proof?.sandboxUpdateIdentity ?? null,
       catalogRevision: fresh ? catalog.catalogRevision : null,
       modelOptions: fresh
         ? catalog.modelOptions.map(({ id, label, effortOptions }) => ({ id, label, effortOptions }))
@@ -1324,7 +1329,10 @@ export async function createAgyReadOnlyAdapter({ featureDir, coreDir = path.join
         assignment: sessionAssignment, assignmentHolder,
         accessMode: hostAccess ? "trusted-full-host" : null,
         // What this process was started from; never rewritten while it lives.
-        launchedRuntime: hostAccess ? launchedRuntime(proof, trustedHost) : null,
+        // A sandboxed session without evidence continues only on equality.
+        launchedRuntime: hostAccess ? launchedRuntime(proof, trustedHost)
+          : updateEvidence(proof, false) === null ? null
+            : launchedRuntime({ ...proof, updateIdentity: updateEvidence(proof, false) }),
         runtimeRevision: proof.runtimeRevision,
         assertTargetCurrent: hostAccess ? assertTargetCurrent : null,
         currentCheckoutProof: targetMode === 'current-branch' ? checkoutWriterProof : null,
@@ -1404,7 +1412,7 @@ export async function createAgyReadOnlyAdapter({ featureDir, coreDir = path.join
         // A process started before an in-place update continues only with the
         // host's proof that the installed runtime is that update of its route.
         if (installed !== null && installed.runtimeRevision !== launched.runtimeRevision
-          ? await verifyRuntimeUpdate(installed.runtimeRevision, installed.updateIdentity ?? null) !== true
+          ? await verifyRuntimeUpdate(installed.runtimeRevision, updateEvidence(installed, hostAccess)) !== true
           : (await runtimeProof({ fresh: false, hostAccess }))?.runtimeRevision !== session.runtimeRevision) throw new Error("Antigravity runtime changed before prompt");
         const observed = session.core.observe(jobId);
         const effortMatches = session.effortConfigId === null
@@ -1647,20 +1655,22 @@ export async function createAgyReadOnlyAdapter({ featureDir, coreDir = path.join
       return !shuttingDown && session?.launchedRuntime && !session.cancelIntent
         ? { sessionId: session.sessionId, ...session.launchedRuntime } : null;
     },
-    // The runtime revision installed now, for a host-access session; null
-    // when it cannot be verified. Observing never adopts it.
+    // The runtime revision installed now, with the evidence for this session's
+    // own sign-in; null when it cannot be verified. Observing never adopts it.
     installedHostRuntime: async childId => {
-      const proof = !sessions.get(childId)?.launchedRuntime ? null
-        : await runtimeProof({ fresh: false, hostAccess: true, observeOnly: true });
+      const session = sessions.get(childId);
+      const hostAccess = session?.accessMode === "trusted-full-host";
+      const proof = !session?.launchedRuntime ? null
+        : await runtimeProof({ fresh: false, hostAccess, observeOnly: true });
       return proof === null ? null
-        : { runtimeRevision: proof.runtimeRevision, updateIdentity: proof.updateIdentity ?? null };
+        : { runtimeRevision: proof.runtimeRevision, updateIdentity: updateEvidence(proof, hostAccess) };
     },
-    // A confined session has no update evidence, so only equality continues it.
+    // For a session without update evidence, which only equality continues.
     // Observed only: the host compares the two before it sends a follow-up.
     sessionRuntime: async childId => {
       const session = sessions.get(childId);
       return session ? { launched: session.runtimeRevision,
-        installed: (await runtimeProof({ fresh: false, hostAccess: session.launchedRuntime !== null,
+        installed: (await runtimeProof({ fresh: false, hostAccess: session.accessMode === "trusted-full-host",
           observeOnly: true }))?.runtimeRevision ?? null } : null;
     },
     modeConfigId: AGY_MODE_CONFIG_ID });

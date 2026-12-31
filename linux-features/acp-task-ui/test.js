@@ -10347,6 +10347,22 @@ test("native send carries the exact model and effort through its generated host 
   }, { hostId: "local", threadId: "thread", turnId: "turn", callId: "call" })`).runInContext(context);
   assert.equal(context.captured.resumeChildId, "prior-child");
   assert.equal(context.captured.message, "", "the native bridge passes a prompt-free resume through");
+  for (const extra of ["", ", completion: \"dispatch\"", ", completion: \"dispatch\", intent_id: \"reopen-1\""]) {
+    context.captured = null;
+    await new vm.Script(`codexLinuxAcpToolCall("codexSend", {
+      resume_child_id: "prior-child", session_effort_id: "high"${extra}
+    }, { hostId: "local", threadId: "thread", turnId: "turn", callId: "call" })`).runInContext(context);
+    assert.equal(context.captured?.message, "", "an omitted message is a prompt-free resume");
+    assert.equal(context.captured.sessionEffortId, "high");
+  }
+  for (const refused of ["resume_child_id: \"prior-child\", message: 7", "child_id: \"prior-child\"",
+    "resume_child_id: \"prior-child\", message: \"Continue\", completion: \"dispatch\""]) {
+    context.captured = null;
+    const result = await new vm.Script(`codexLinuxAcpToolCall("codexSend", { ${refused} },
+      { hostId: "local", threadId: "thread", turnId: "turn", callId: "call" })`).runInContext(context);
+    assert.equal(result.success, false, refused);
+    assert.equal(context.captured, null, "a refused call never reaches the host");
+  }
   const missingPrompt = await new vm.Script(`codexLinuxAcpToolCall("codexSend", {
     message: ""
   }, { hostId: "local", threadId: "thread", turnId: "turn", callId: "call" })`).runInContext(context);

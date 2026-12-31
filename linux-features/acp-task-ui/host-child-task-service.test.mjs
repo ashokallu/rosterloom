@@ -1825,6 +1825,66 @@ test('the orchestrator can reopen a selected session without sending a message',
   assert.equal(untouched.messages.length, messagesBefore);
 });
 
+for (const fixtureKind of ['agy', 'claude-code', 'codex-acp', 'deepseek', 'grok-build', 'mcode', 'mimo', 'muse', 'opencode', 'pi', 'qwen-code', 'vibe']) {
+  test(`a ${fixtureKind} resume without a message reopens the session whatever completion is named`, async t => {
+    // Grok and Vibe are ready only when their adapter binds the model catalog.
+    const readiness = ['grok-build', 'vibe'].includes(fixtureKind) ? () => ({
+      eligible: true, status: 'ready', expectedVersion: '1', installedVersion: '1',
+      expectedCliVersion: '1', installedCliVersion: '1', runtimeIdentityVerified: true, confinementVerified: true,
+      runtimeRevision, modelOptions, catalogRevision,
+      modelDiscovery: { source: 'acp-session-config', observedAt: new Date().toISOString() },
+    }) : undefined;
+    const f = await fixture(t, { storeKind: 'v2', fixtureKind, readiness });
+    const config = { ...agentConfig, kind: fixtureKind };
+    const choice = { conversationId: 'parent', agentKinds: [fixtureKind], agentConfigs: [config] };
+    const prepared = await f.host.prepareGrant(choice);
+    assert.equal(prepared.ok, true, prepared.error);
+    const grant = await f.host.grantCommit({ ...choice, threadId: 'parent', turnId: 'turn', intentId: prepared.json.intentId });
+    assert.equal(grant.ok, true, grant.error);
+    let calls = 0;
+    const send = extra => f.host.codexSend({ conversationId: 'parent', sourceThreadId: 'parent', sourceTurnId: 'turn',
+      sourceHostId: 'local', sourceCallId: `resume-${++calls}`, ...extra });
+    for (const extra of [{}, { completion: 'dispatch' }, { completion: 'dispatch', intentId: 'reopen_dispatch' },
+      { message: '', completion: 'accepted' }]) {
+      const childId = await f.seedPrior({ status: 'cancelled', agentKind: fixtureKind });
+      const reopened = await send({ resumeChildId: childId, ...extra });
+      assert.equal(reopened.ok, true, `${JSON.stringify(extra)}: ${reopened.error}`);
+      assert.equal(reopened.json.childId, childId);
+      assert.equal(reopened.json.promptFree, true);
+    }
+    assert.deepEqual(f.prompts, [], 'nothing was replayed or sent');
+    const held = await f.seedPrior({ status: 'cancelled', agentKind: fixtureKind });
+    for (const [extra, code] of [
+      [{ completion: 'dispatch', intentId: 'reopen_scope', writeScope: { prefixes: ['src'] } }, 'WRITE_SCOPE_READ_ONLY'],
+      [{ intentId: 'reopen_intent' }, 'resume_workspace_reconstruction_authority'],
+      [{ message: 7 }, 'message_required'],
+    ]) {
+      const refused = await send({ resumeChildId: held, ...extra });
+      assert.equal(refused.ok, false, JSON.stringify(extra));
+      assert.equal(refused.code, code);
+      assert.equal(refused.delivery, 'not-dispatched');
+    }
+    const empty = await send({ agentKind: fixtureKind, modelId: config.modelId, effortId: config.effortId, targetMode: 'read-only' });
+    assert.equal(empty.code, 'message_required');
+    assert.equal(empty.delivery, 'not-dispatched');
+    const unbound = await send({ agentKind: fixtureKind, modelId: config.modelId, effortId: config.effortId,
+      targetMode: 'read-only', message: 'Inspect', completion: 'dispatch' });
+    assert.equal(unbound.ok, false);
+    assert.equal(unbound.delivery, 'not-dispatched', 'a malformed request is never uncertain');
+    assert.deepEqual(f.prompts, []);
+    // An intent that already names a send is evidence about that send.
+    const sent = await send({ agentKind: fixtureKind, modelId: config.modelId, effortId: config.effortId,
+      targetMode: 'read-only', message: 'Inspect', intentId: 'earlier_send' });
+    assert.equal(sent.ok, true, sent.error);
+    const prompts = f.prompts.length;
+    const reused = await send({ resumeChildId: held, completion: 'dispatch', intentId: 'earlier_send' });
+    assert.equal(reused.code, 'resume_workspace_reconstruction_authority');
+    assert.equal(reused.delivery, 'not-dispatched');
+    assert.equal((await f.store.read({ childId: held })).child.status, 'cancelled');
+    assert.equal(f.prompts.length, prompts);
+  });
+}
+
 test('the orchestrator resume adopts a verified runtime revision change', async t => {
   const readiness = {
     eligible: true, status: 'ready', expectedVersion: '1', installedVersion: '1',
@@ -7131,6 +7191,46 @@ test("same-session effort changes before an idle follow-up and omission restores
   assert.equal(f.creates.length, 1);
 });
 
+test("a sandboxed session follows an installed update only with its own unchanged sign-in", async t => {
+  const { createHash } = await import("node:crypto");
+  const digest = value => createHash("sha256").update(value).digest("hex");
+  const evidence = (account, cli) => ({ fixed: digest("fixed"), account: account === null ? null : digest(account),
+    components: [{ name: "cli", path: "/fixture/agent", slot: "/fixture/agent", owner: 1000, sha256: digest(cli) }] });
+  let f, childId = null, installed = null, live = null;
+  f = await fixture(t, { turnControlAdapter: {
+    setSessionEffort: async ({ sessionId, jobId, effortId }) =>
+      ({ outcome: "confirmed", sessionId, jobId, observedEffortId: effortId ?? agentConfig.effortId }),
+    liveHostRuntime: id => id === childId ? live : null,
+    installedHostRuntime: async () => { if (installed instanceof Error) throw installed; return installed; },
+  } });
+  const started = await sendInitial(f, effortChoice);
+  assert.equal(started.ok, true, started.error);
+  const bound = (await f.store.read({ childId: started.json.childId })).child;
+  await grantSessionEfforts(f, bound.parentTaskId, [effortChoice]);
+  live = { sessionId: bound.binding.sessionId, runtimeRevision: bound.runtimeRevision, hostAccess: false,
+    routeId: null, runtimeDigest: null, updateIdentity: evidence("own", "one") };
+  childId = bound.childId;
+  let calls = 0;
+  const follow = () => f.host.sendGrantedFollowUp({ conversationId: bound.parentTaskId, childId,
+    message: "Continue.", idempotencyKey: `follow-${++calls}` });
+  const update = account => ({ runtimeRevision: digest("two"), updateIdentity: evidence(account, "two") });
+  const prompts = f.prompts.length;
+  const signedOut = Object.assign(new Error("sign in again"), { beforeContact: true });
+  for (const [next, reason] of [[update("host"), /runtime changed/u], [update(null), /runtime changed/u],
+    [null, /runtime changed/u], [signedOut, /sign in again/u]]) {
+    installed = next;
+    const refused = await follow();
+    assert.equal(refused.ok, false);
+    assert.equal(refused.delivery, "not-dispatched");
+    assert.match(refused.error, reason);
+  }
+  assert.equal(f.prompts.length, prompts);
+  installed = update("own");
+  const continued = await follow();
+  assert.equal(continued.ok, true, continued.error);
+  assert.equal(f.prompts.length, prompts + 1);
+});
+
 test("same-session effort on prompt-free resume uses the reopened provider session", async t => {
   const changes = [];
   const f = await fixture(t, { turnControlAdapter: {
@@ -8464,8 +8564,10 @@ test("saved Claude Opus Medium Architect and Critic resume on High + allowed Med
   // Positive: explicit switch to granted primary High without altering saved binding effort.
   for (const [role, entry] of [["architect", archCurrent], ["critic", criticIsolated]]) {
     const changesBefore = effortChanges.length;
+    // Writable sessions: no message, and the completion a caller may add by habit.
     const raised = await nativeCall({ sourceTurnId: "high-both-scoped",
-      resumeChildId: entry.childId, councilRole: role, sessionEffortId: "high", message: "" });
+      resumeChildId: entry.childId, councilRole: role, sessionEffortId: "high",
+      completion: "dispatch", intentId: `reopen_${role}` });
     assert.equal(raised.ok, true, `${role} explicit-high: ${raised.error}`);
     assert.notEqual(raised.code, "grant_tuple_missing");
     assert.equal(raised.json.promptFree, true);
@@ -8483,6 +8585,11 @@ test("saved Claude Opus Medium Architect and Critic resume on High + allowed Med
     resumeChildId: archCurrent.childId, councilRole: "critic", message: "" });
   assert.equal(wrongRoleArch.ok, false);
   assert.equal(wrongRoleArch.delivery, "not-dispatched");
+  const widened = await nativeCall({ sourceTurnId: "high-both-scoped", resumeChildId: archCurrent.childId,
+    councilRole: "architect", completion: "dispatch", writeScope: { prefixes: ["src"] }, intentId: "reopen_wider" });
+  assert.equal(widened.ok, false);
+  assert.equal(widened.delivery, "not-dispatched");
+  assert.equal(widened.code, "resume_workspace_reconstruction_authority");
   const wrongRoleCritic = await nativeCall({ sourceTurnId: "high-both-scoped",
     resumeChildId: criticIsolated.childId, councilRole: "architect", message: "" });
   assert.equal(wrongRoleCritic.ok, false);

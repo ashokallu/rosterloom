@@ -216,7 +216,7 @@ test('a new AGY launch does not follow update evidence that only continues live 
 });
 
 // The sign-in is replaced while the same private profile path stays in use.
-test('AGY update evidence holds only while the private sign-in file is not replaced', { skip: !linux }, async t => {
+test('AGY update evidence without a readable refresh token holds only while the sign-in file is not replaced', { skip: !linux }, async t => {
   const home = await realpath(await mkdtemp(path.join(os.tmpdir(), 'agy-id-')));
   t.after(() => rm(home, { recursive: true, force: true }));
   const cliPath = path.join(home, 'agy'), profile = path.join(agyCredentialHome(home), 'gemini/antigravity-acp');
@@ -239,6 +239,76 @@ test('AGY update evidence holds only while the private sign-in file is not repla
   assert.equal(await reason('two'), 'account-evidence-unavailable');
   await rm(token);
   assert.equal(await reason('two'), 'account-evidence-unavailable');
+});
+
+async function signInHome(t) {
+  const home = await realpath(await mkdtemp(path.join(os.tmpdir(), 'agy-id-')));
+  t.after(() => rm(home, { recursive: true, force: true }));
+  const cliPath = path.join(home, 'agy');
+  await writeFile(cliPath, 'one');
+  // Written beside the file and renamed over it, as a refresh and a sign-in both do.
+  const signIn = async (value, scope = 'trusted-host') => {
+    const profile = path.join(agyCredentialHome(home, scope), 'gemini/antigravity-acp');
+    await mkdir(profile, { recursive: true, mode: 0o700 });
+    const token = path.join(profile, 'antigravity-oauth-token');
+    await writeFile(token + '-new', typeof value === 'string' ? value : JSON.stringify(value), { mode: 0o600 });
+    await rename(token + '-new', token);
+  };
+  const observe = (version, scope = 'trusted-host') => agyUpdateIdentity({ cliPath, cliDigest: hash(version),
+    serverPath: null, serverDigest: null, helperPath: null, helperDigest: null,
+    bwrapPath: '/usr/bin/bwrap', bwrapDigest: hash('bwrap'), sourceDigest: hash('source') }, { home, scope });
+  return { signIn, observe };
+}
+const signInFile = (grant, access, extra = {}) => ({ token: { access_token: access, token_type: 'Bearer',
+  refresh_token: grant, expiry: `expiry-${access}` }, auth_method: 'fixture', ...extra });
+
+test('AGY update evidence survives a token refresh and ends with any other sign-in change', { skip: !linux }, async t => {
+  const f = await signInHome(t);
+  for (const shape of [signInFile, (grant, access, extra) => ({ refresh_token: grant, access_token: access,
+    expiry_date: access.length, id_token: `id-${access}`, ...extra })]) {
+    await f.signIn(shape('grant-one', 'first'));
+    const before = await f.observe('one');
+    const reason = async value => { await f.signIn(value); return evaluateRuntimeUpdate(before, await f.observe('two')).reason; };
+    assert.equal(await reason(shape('grant-one', 'second-access')), null, 'a refresh keeps the sign-in');
+    assert.equal(await reason(shape('grant-two', 'first')), 'account-changed', 'a new sign-in');
+    assert.equal(await reason(shape('grant-one', 'first', { project: 'other' })), 'account-changed', 'an unknown member');
+    for (const unreadable of [shape('', 'first'), shape(7, 'first'), '{"token":', '[]', 'null'])
+      assert.equal(await reason(unreadable), 'account-changed', 'no refresh token to compare');
+    assert.equal(await reason(shape('grant-one', 'third')), null, 'the original sign-in is recognized again');
+    const evidence = JSON.stringify(before);
+    for (const secret of ['grant-one', 'first']) assert.ok(!evidence.includes(secret), 'evidence carries no token');
+  }
+});
+
+test('AGY sandboxed and host sign-ins never vouch for each other', { skip: !linux }, async t => {
+  const f = await signInHome(t);
+  await f.signIn(signInFile('grant-one', 'first'));
+  assert.equal((await f.observe('one', 'sandbox')).account, null);
+  await f.signIn(signInFile('grant-one', 'first'), 'sandbox');
+  const [host, sandbox] = [await f.observe('one'), await f.observe('one', 'sandbox')];
+  assert.equal(evaluateRuntimeUpdate(host, sandbox).reason, 'account-changed');
+  await f.signIn(signInFile('grant-two', 'second'));
+  assert.equal(evaluateRuntimeUpdate(sandbox, await f.observe('two', 'sandbox')).ok, true);
+});
+
+test('a live AGY session continues past an update and a token refresh, not past a new sign-in', { skip: !linux }, async t => {
+  const id = await signInHome(t);
+  const account = async value => { await id.signIn(value); return { account: (await id.observe('any')).account }; };
+  const f = await fixture(t, { attest: await account(signInFile('grant-one', 'first')) });
+  const first = await f.send();
+  assert.equal(first.ok, true, first.error);
+  const { childId } = first.json;
+  await f.replied(childId, 'peer one turn 1');
+  f.stage(await f.install('two', { attest: await account(signInFile('grant-one', 'second')) }));
+  const followed = await f.send({ childId });
+  assert.equal(followed.ok, true, followed.error);
+  await f.replied(childId, 'peer one turn 2');
+  f.stage(await f.install('three', { attest: await account(signInFile('grant-two', 'third')) }));
+  const refused = await f.send({ childId, intentId: 'new_sign_in' });
+  assert.equal(refused.ok, false);
+  assert.equal(refused.delivery, 'not-dispatched');
+  assert.match(refused.error, /runtime (identity )?changed/u);
+  assert.equal(f.launches(), 1);
 });
 
 test('evidence seen earlier does not cover a later observation without any', { skip: !linux }, async t => {
@@ -417,7 +487,7 @@ for (const [name, change, later] of [
     slot: path.join(f.root, 'agy'), owner: 0, sha256: hash('two') }] } })],
   ['a changed companion runtime', () => ({ attest: { fixed: hash('other') } })],
   ['a changed launch environment', () => ({ env: { EXTRA: '1' } })],
-  ['another or refreshed sign-in', () => ({ attest: { account: hash('account-two') } })],
+  ['another sign-in', () => ({ attest: { account: hash('account-two') } })],
   ['an unobserved account', () => ({ attest: { account: null } })],
   // The older anchor alone is not evidence for a live session.
   ['missing update evidence', () => ({ attest: null })],

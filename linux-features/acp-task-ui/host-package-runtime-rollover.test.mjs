@@ -132,6 +132,40 @@ test('Codex refresh and launch bind the same installation, source, helpers and p
   check(before, await codex(update), false);
 });
 
+test('live Claude and Codex sessions follow a package update only on complete, unchanged evidence', async t => {
+  const { claude, codex, auth } = await installation(t);
+  const continues = (before, after) => {
+    const routes = createTrustedHostRoutes(), kind = before.agentKind;
+    for (const runtimeDescriptor of [before, after]) routes.register(kind, { routeId: kind,
+      accessModes: ['trusted-full-host'], launchReady: true, replace: true,
+      runtimeDigest: runtimeDescriptor.runtimeDigest, runtimeDescriptor });
+    return isTrustedHostRuntimeUpdate({ routes, routeId: kind, fromDigest: before.runtimeDigest, live: true,
+      fromRevision: before.runtimeRevision, toRevision: after.runtimeRevision, fromIdentity: before.updateIdentity ?? null });
+  };
+  const update = { cliVersion: '2.0.1', cliSha256: hash('updated'), commandSha256: hash('updated') };
+  const before = await codex();
+  assert.ok(before.updateIdentity, 'a readable account and complete packages are evidence');
+  const after = await codex(update);
+  assert.equal(continues(before, after), true);
+  assert.equal(continues(after, before), false, 'a downgrade');
+  assert.equal(continues(before, await codex({ cliSha256: hash('rebuilt'), commandSha256: hash('rebuilt') })), false,
+    'other bytes under the same version');
+  assert.equal(continues(before, await codex({ ...update, bwrapSha256: hash('other') })), false, 'a fixed input');
+  const { updateIdentity: _evidence, ...unproven } = after;
+  assert.equal(continues(before, unproven), false, 'missing evidence');
+  const signIn = value => writeFile(auth, JSON.stringify(value), { mode: 0o600 });
+  await signIn({ auth_mode: 'chatgpt', tokens: { account_id: 'acct-1', access_token: 'renewed' } });
+  assert.equal(continues(before, await codex(update)), true, 'a token refresh');
+  await signIn({ auth_mode: 'chatgpt', tokens: { account_id: 'acct-2', access_token: 'tok-1' } });
+  assert.equal(continues(before, await codex(update)), false, 'another account');
+  await signIn({});
+  const signedOut = await codex(update);
+  assert.equal(signedOut.updateIdentity, undefined);
+  assert.equal(continues(before, signedOut), false, 'no account');
+  assert.equal(continues(await claude('2.0.0'), await claude('2.0.1')), true);
+  assert.equal(continues(await claude('2.0.0'), await claude('2.0.1', { account: 'different' })), false);
+});
+
 test('Claude and Codex successors build real launch plans and fail closed on revocation, symlinks, and malformed package evidence', async t => {
   const { claude, codex } = await installation(t);
   const cases = [

@@ -225,20 +225,50 @@ async function agyProfileReady(home, scope, useCli) {
   }
 }
 
-// Evidence for the shared retained-session update policy, for host access on
-// the CLI route. The account itself is never read: the private sign-in file
-// not having been replaced is the only proof it is the same one. A new sign-in
-// and a token refresh both replace it, and neither can then be told apart.
-export async function agyUpdateIdentity(proof, { home = os.homedir() } = {}) {
+// The members a token refresh replaces. Every other member of the sign-in file,
+// including one this code does not know, has to stay as it was.
+const AGY_REFRESHED_MEMBERS = new Set(["access_token", "id_token", "expiry", "expiry_date", "expires_at", "expires_in"]);
+
+// Names the sign-in a private token file holds, as a value that survives a
+// token refresh and that a new sign-in changes: a refresh keeps the refresh
+// token, a sign-in issues another. A file without a readable refresh token
+// proves only that it was not replaced. The result is hashed by the caller and
+// token values never leave this module.
+async function agySignInEvidence(file) {
+  const handle = await open(file, constants.O_RDONLY | constants.O_NOFOLLOW);
+  try {
+    const place = info => [info.dev, info.ino, info.size, info.mtimeNs, info.ctimeNs].map(String);
+    const info = await handle.stat({ bigint: true });
+    if (!info.isFile() || info.uid !== BigInt(process.getuid()) || info.nlink !== 1n ||
+        (info.mode & 0o077n) !== 0n || info.size < 1n || info.size > 65536n) {
+      throw new Error("AGY sign-in file is not owner-only and private");
+    }
+    const text = await handle.readFile("utf8");
+    if (JSON.stringify(place(await handle.stat({ bigint: true }))) !== JSON.stringify(place(info))) {
+      throw new Error("AGY sign-in file changed while it was read");
+    }
+    let signIn = null;
+    try { signIn = JSON.parse(text); } catch { /* only its place can be compared */ }
+    const grant = signIn?.token?.refresh_token ?? signIn?.refresh_token;
+    if (typeof grant !== "string" || grant.trim() === "") return ["file", ...place(info)];
+    return ["sign-in", JSON.stringify(signIn, (key, value) => AGY_REFRESHED_MEMBERS.has(key) ? undefined
+      : value !== null && typeof value === "object" && !Array.isArray(value)
+        ? Object.fromEntries(Object.entries(value).sort(([left], [right]) => left < right ? -1 : 1)) : value)];
+  } finally { await handle.close(); }
+}
+
+// Evidence for the shared retained-session update policy, on the CLI route.
+// Sandboxed and host-access sessions sign in separately, so each is judged by
+// the profile named in `scope`.
+export async function agyUpdateIdentity(proof, { home = os.homedir(), scope = "trusted-host" } = {}) {
   if (!proof?.cliPath || !proof.cliDigest) return null;
   let owner;
   try { owner = (await stat(proof.cliPath)).uid; } catch { return null; }
   const hash = value => createHash("sha256").update(JSON.stringify(value)).digest("hex");
   let account = null;
   try {
-    const profile = await verifyAgyCredentialProfile(agyCredentialHome(home), home, true, "trusted-host");
-    const file = await lstat(path.join(profile, "antigravity-oauth-token"), { bigint: true });
-    account = hash([profile, ...[file.dev, file.ino, file.size, file.mtimeNs, file.ctimeNs].map(String)]);
+    const profile = await verifyAgyCredentialProfile(agyCredentialHome(home, scope), home, true, scope);
+    account = hash([profile, ...await agySignInEvidence(path.join(profile, "antigravity-oauth-token"))]);
   } catch { /* unproven */ }
   return { account,
     fixed: hash({ serverPath: proof.serverPath, server: proof.serverDigest,
@@ -1104,7 +1134,8 @@ export function createAgy111CandidateRuntime({ featureDir, coreDir, home = os.ho
   async function observeRuntime(options) {
     const proof = await verifyRuntime(options);
     return proof.runtimeIdentityVerified
-      ? { ...proof, updateIdentity: await agyUpdateIdentity(proof, { home }) } : proof;
+      ? { ...proof, updateIdentity: await agyUpdateIdentity(proof, { home }),
+        sandboxUpdateIdentity: await agyUpdateIdentity(proof, { home, scope: "sandbox" }) } : proof;
   }
 
   return Object.freeze({ verifyRuntime: observeRuntime, createConfinedTransport, createOwnerConnectTransport,

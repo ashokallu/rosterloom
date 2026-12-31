@@ -13818,9 +13818,12 @@ export function createAcpChildTaskHost(options = {}) {
 
   // Update evidence for the verified revisions this host observed last. A live
   // session carries its own launch evidence; this is what it is compared with.
+  // Sandboxed and host-access sessions may use different sign-ins, so evidence
+  // for one never stands for the other.
   const observedUpdateIdentities = new Map();
-  function rememberUpdateIdentity(kind, revision, value) {
+  function rememberUpdateIdentity(agentKind, hostAccess, revision, value) {
     if (!/^[0-9a-f]{64}$/u.test(revision ?? "")) return;
+    const kind = `${agentKind}:${hostAccess ? "host" : "sandbox"}`;
     const seen = observedUpdateIdentities.get(kind) ?? new Map();
     observedUpdateIdentities.set(kind, seen);
     seen.delete(revision);
@@ -13832,19 +13835,20 @@ export function createAcpChildTaskHost(options = {}) {
     if (seen.size > 16) seen.delete(seen.keys().next().value);
   }
 
-  const observedUpdateIdentity = (adapter, revision) => observedUpdateIdentities.get(adapter.kind)?.get(revision) ?? null;
+  const observedUpdateIdentity = (adapter, live, revision) => observedUpdateIdentities
+    .get(`${adapter.kind}:${live.hostAccess === false ? "sandbox" : "host"}`)?.get(revision) ?? null;
 
   // `current` is the evidence that came with this observation of
   // observedRevision; a caller holding a fresh one passes it directly.
   function liveRuntimeUpdateProven(adapter, live, observedRevision, requestedRevision, selection,
-    current = observedUpdateIdentity(adapter, observedRevision)) {
+    current = observedUpdateIdentity(adapter, live, observedRevision)) {
     const updates = identity => evaluateRuntimeUpdate(live.updateIdentity, identity).ok;
     // Judged against the current observation, not only the registered route: an
     // account can change after a route was verified.
     if (!updates(current)) return false;
     if (live.hostAccess === false && live.routeId === null) {
       return selection == null && (requestedRevision === live.runtimeRevision ||
-        requestedRevision === observedRevision || updates(observedUpdateIdentity(adapter, requestedRevision)));
+        requestedRevision === observedRevision || updates(observedUpdateIdentity(adapter, live, requestedRevision)));
     }
     const from = { routes: trustedHostRoutes, routeId: live.routeId,
       fromDigest: live.runtimeDigest, fromRevision: live.runtimeRevision, live: true, fromIdentity: live.updateIdentity ?? null };
@@ -13861,7 +13865,7 @@ export function createAcpChildTaskHost(options = {}) {
   // failed one is repeated once, unless it ran out of time. A failed
   // verification registers nothing, so the retained route survives.
   async function refreshedLiveRuntimeUpdate(adapter, live, observedRevision, requestedRevision, request,
-    current = observedUpdateIdentity(adapter, observedRevision)) {
+    current = observedUpdateIdentity(adapter, live, observedRevision)) {
     const proven = () => liveRuntimeUpdateProven(adapter, live, observedRevision, requestedRevision, request.trustedHostSelection, current);
     if (proven()) return true;
     // Verifying the route again cannot supply missing or foreign evidence.
@@ -13908,10 +13912,14 @@ export function createAcpChildTaskHost(options = {}) {
       const observed = await adapter.installedHostRuntime(childId);
       installed = observed?.runtimeRevision ?? null;
       evidence = observed?.updateIdentity ?? null;
-      rememberUpdateIdentity(adapter.kind, installed, evidence);
-    } catch { installed = null; /* refused below */ }
+      rememberUpdateIdentity(adapter.kind, live.hostAccess !== false, installed, evidence);
+    } catch (error) {
+      if (error?.beforeContact === true && typeof error.message === "string")
+        return { ...refusal, status: "runtime-unavailable", reason: error.message };
+      installed = null; /* refused below */
+    }
     return installed === live.runtimeRevision || (installed !== null &&
-      await refreshedLiveRuntimeUpdate(adapter, live, installed, runtimeRevision, request, evidence)) ? null : refusal;
+      await refreshedLiveRuntimeUpdate(adapter, live, installed, runtimeRevision, request, evidence)) ? null : { ...refusal, installedVerified: /^[0-9a-f]{64}$/u.test(installed ?? "") };
   }
 
   function canCompactOnRetainedCodex(adapter, childId, runtimeRevision, request, dispatching = false) {
@@ -14036,9 +14044,13 @@ export function createAcpChildTaskHost(options = {}) {
       const runtimeRevision = trimmed(result?.runtimeRevision);
       const runtimeInputs = verifiedRuntimeInputs(result?.verifiedRuntimeInputs);
       if (result?.runtimeIdentityVerified !== true || result.confinementVerified !== true)
-        rememberUpdateIdentity(adapter.kind, runtimeRevision, null);
+        for (const hostAccess of [true, false]) rememberUpdateIdentity(adapter.kind, hostAccess, runtimeRevision, null);
       // A newer check owns the evidence once it has started.
-      else if (mayUpdateCache) rememberUpdateIdentity(adapter.kind, runtimeRevision, result.updateIdentity);
+      else if (mayUpdateCache) {
+        rememberUpdateIdentity(adapter.kind, true, runtimeRevision, result.updateIdentity);
+        rememberUpdateIdentity(adapter.kind, false, runtimeRevision,
+          result.sandboxUpdateIdentity === undefined ? result.updateIdentity : result.sandboxUpdateIdentity);
+      }
       // Grok and Vibe bind selection to more than the normalized UI choices.
       // Vibe includes its account and runtime identities; recomputing a hash
       // from the visible options alone would erase that binding.
@@ -19514,7 +19526,8 @@ export function createAcpChildTaskHost(options = {}) {
       return { error: "childId, reopenChildId and resumeChildId are mutually exclusive" };
     }
     const resumeWithoutPrompt = typeof params?.message === "string" && resumeChildId !== null && message.trim().length === 0;
-    if (!resumeWithoutPrompt && message.trim().length === 0) return { error: "a message is required" };
+    if (!resumeWithoutPrompt && message.trim().length === 0) return { error: "a message is required",
+      code: "message_required", delivery: "not-dispatched" };
     const sessionEffortId = normalizeSessionEffort(params?.sessionEffortId);
     if (sessionEffortId === undefined ||
         (sessionEffortId !== null && (reopenChildId !== null || (resumeChildId !== null && !resumeWithoutPrompt) ||
@@ -19693,7 +19706,7 @@ export function createAcpChildTaskHost(options = {}) {
       : await ownerDirectBranchConfirmation(params);
     const validated = validateSendRequest(params, { directBranchConfirmed });
     if (validated.error != null) return fail(validated.error,
-      validated.code ? { code: validated.code, delivery: validated.delivery ?? "not-dispatched" } : undefined);
+      { ...(validated.code ? { code: validated.code } : {}), delivery: validated.delivery ?? "not-dispatched" });
     const request = validated.request;
     const resolved = adapterFor(request.agentKind);
     if (resolved.error != null) return fail(resolved.error);
@@ -22018,7 +22031,7 @@ export function createAcpChildTaskHost(options = {}) {
 
   // A no-prompt reopen may succeed before the original scope can be proved.
   // Recover it for a follow-up only while this child still owns the checkout.
-  async function recoverIsolatedScopeForChild(child) {
+  async function recoverIsolatedScopeForChild(child, { resuming = false } = {}) {
     const { childId, parentTaskId, worktree } = child;
     if (!worktree?.path) return null;
     const creatorChildId = worktree.creatorChildId ?? childId;
@@ -22027,9 +22040,18 @@ export function createAcpChildTaskHost(options = {}) {
     if (checkoutLock?.activeChildId !== childId) return null;
     const proof = await proveRetainedScope(child, worktree, creatorChildId, checkoutLock, childId, parentTaskId);
     if (!proof) return null;
-    await transferLedger.assertCheckoutWritable({
-      ...ownership, childId, expectedEpoch: worktree.ownerEpoch ?? null,
-    });
+    try {
+      await transferLedger.assertCheckoutWritable({
+        ...ownership, childId, expectedEpoch: worktree.ownerEpoch ?? null,
+      });
+    } catch (error) {
+      // Closing a writer releases its checkout, and Resume takes it back. Only
+      // a resume may read the scope of its own current released generation;
+      // resume admission still proves the release before anything is reserved.
+      if (!resuming || error?.code !== "checkout_writer_released" ||
+          error.activeChildId !== childId || error.reconciledByChildId !== childId ||
+          error.releasedOwnerEpoch !== (worktree.ownerEpoch ?? 1)) throw error;
+    }
     return await store.scopeProofHeadMatches({ childId, head: proof.head }) ? proof : null;
   }
 
@@ -22084,7 +22106,7 @@ export function createAcpChildTaskHost(options = {}) {
       ? proof : null;
   }
 
-  async function retainedWriterScope(child, { trustedFullHost, replacement = false } = {}) {
+  async function retainedWriterScope(child, { trustedFullHost, replacement = false, resuming = false } = {}) {
     if (replacement) return (await replacementWriterScopeProof(child, trustedFullHost))?.scope ?? null;
     const live = liveChildren.get(child.childId);
     if (live != null) {
@@ -22095,7 +22117,7 @@ export function createAcpChildTaskHost(options = {}) {
     if (child.targetMode === "current-branch") {
       return (await recoverCurrentBranchScopeForChild(child, { trustedFullHost }))?.scope ?? null;
     }
-    return (await recoverIsolatedScopeForChild(child))?.scope ?? null;
+    return (await recoverIsolatedScopeForChild(child, { resuming }))?.scope ?? null;
   }
 
   // Records an admitted owner-panel successor's whole-copy scope, so a later
@@ -22970,7 +22992,7 @@ export function createAcpChildTaskHost(options = {}) {
         ...(retainedCompact ? { retainedCompactRevision: child.runtimeRevision } : {}),
         verifyRuntimeUpdate: async (observedRevision, updateIdentity = null) => {
           const live = liveHostRuntime(adapter, child.childId);
-          rememberUpdateIdentity(adapter.kind, observedRevision, updateIdentity);
+          if (live !== null) rememberUpdateIdentity(adapter.kind, live.hostAccess !== false, observedRevision, updateIdentity);
           return live !== null && refreshedLiveRuntimeUpdate(adapter, live, observedRevision,
             request.agentConfig?.runtimeRevision, request, updateIdentity);
         },
@@ -26280,7 +26302,7 @@ export function createAcpChildTaskHost(options = {}) {
       acceptWritableStart: acceptWritableStart !== null });
     if (validated.error != null) {
       return fail(validated.error,
-        validated.code ? { code: validated.code, delivery: validated.delivery ?? "not-dispatched" } : undefined);
+        { ...(validated.code ? { code: validated.code } : {}), delivery: validated.delivery ?? "not-dispatched" });
     }
     const request = validated.request;
     request.acceptWritableStart = acceptWritableStart;
@@ -28079,7 +28101,7 @@ export function createAcpChildTaskHost(options = {}) {
     const validated = validateSendRequest(params, { directBranchConfirmed });
     if (validated.error != null) {
       return fail(validated.error,
-        validated.code ? { code: validated.code, delivery: validated.delivery ?? "not-dispatched" } : undefined);
+        { ...(validated.code ? { code: validated.code } : {}), delivery: validated.delivery ?? "not-dispatched" });
     }
     if (Date.now() > grant.expiresAtMs ||
         directGrantIdentity(validated.request) !== grant.identity) {
@@ -30039,6 +30061,8 @@ export function createAcpChildTaskHost(options = {}) {
     const hostTransfer = transferRequests.get(params);
     const call = codexCallIdentity(params);
     if (call.error != null) return fail(call.error);
+    // A resume that names no message asks for the session, not for a prompt.
+    if (params.resumeChildId != null && params.message == null) params = { ...params, message: "" };
     const replaceScope = Object.hasOwn(params, "replaceWriteScope");
     let scopeReplacement = null;
     if (replaceScope && (nativeOrigin?.tool !== "acp_send_child_task" || autopilot ||
@@ -30357,9 +30381,20 @@ export function createAcpChildTaskHost(options = {}) {
       // whole-target default below must not replace the saved scope.
       const promptFreeResume = isResume && typeof params?.message === "string" &&
         params.message.trim().length === 0;
-      if (promptFreeResume && (params.writeScope != null || params.intentId != null))
-        return fail("A prompt-free resume uses the saved workspace authority. Omit write_scope and intent_id.",
-          { code: "resume_workspace_reconstruction_authority", delivery: "not-dispatched" });
+      if (promptFreeResume) {
+        // Completion says when a prompt's receipt returns, and there is none to
+        // wait for. Dispatch completion requires an intent, so one that names
+        // no earlier send is only part of that request.
+        const dispatchIntentOnly = params.completion === "dispatch" && validWriteIntent(params.intentId) &&
+          (await transferLedger?.readSendIntent(params.conversationId, params.intentId) ?? null) === null;
+        if (params.writeScope != null || (params.intentId != null && !dispatchIntentOnly))
+          return fail("A prompt-free resume uses the saved workspace authority. Omit write_scope and intent_id.",
+            { code: "resume_workspace_reconstruction_authority", delivery: "not-dispatched" });
+        if (["settled", "dispatch", "accepted"].includes(params.completion)) {
+          const { completion: _completion, intentId: _intentId, ...resume } = params;
+          params = resume;
+        }
+      }
       const projectlessWriter = targetMode === "isolated-worktree" && selected.projectRoot === null && nativeOrigin?.checkout === null;
       if (replaceScope && (!linkedChild || linkedChild.targetMode !== targetMode ||
           !["current-branch", "isolated-worktree"].includes(targetMode) || projectlessWriter ||
@@ -30370,6 +30405,9 @@ export function createAcpChildTaskHost(options = {}) {
             (selected.projectRoot === null || nativeOrigin.checkout?.checkoutRoot !== selected.projectRoot))
           return fail(`owner did not allow ${targetMode} writes for this exact tuple and project`);
         try { nativeOrigin.assertCurrent(); } catch { return fail("native source retired"); }
+        // A writer's receipt waits for settlement. Normalized before the intent
+        // is read, so a retry naming either completion is the same request.
+        if (params.completion === "dispatch") params = { ...params, completion: "settled" };
         const unassignedWriter = requestedRole === undefined && !linkedChild?.continuity;
         if (!autopilot && !unassignedWriter && !["investigator", "workhorse", "planner", "architect", "critic", "code-reviewer"].includes(requestedRole))
           return fail("native writes require a configured investigator, workhorse, planner, architect, critic or code-reviewer role");
@@ -30402,7 +30440,7 @@ export function createAcpChildTaskHost(options = {}) {
             }
             try {
               retainedScope = await retainedWriterScope(linkedChild, {
-                trustedFullHost: trustedHostSelection != null, replacement: isReopen,
+                trustedFullHost: trustedHostSelection != null, replacement: isReopen, resuming: isResume,
               });
             } catch {}
             // A verified unbound predecessor can start a fresh isolated

@@ -9,6 +9,7 @@ import { homedir } from "node:os";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { CODEX_RUNTIME_VERSIONS } from "./host-codex-runtime.mjs";
+import { launchedRuntime, liveRuntimeCurrent, liveRuntimeHooks } from "./host-trusted-host-access.mjs";
 
 const MAX_OUTPUT_BYTES = 64 * 1024;
 const MODEL_CATALOG_TTL_MS = 10 * 60_000;
@@ -358,7 +359,7 @@ export async function createCodexReadOnlyAdapter({ featureDir, coreDir = path.jo
       expectedVersion: CODEX_RUNTIME_VERSIONS.adapter, installedVersion: proof?.adapterVersion ?? null,
       expectedCliVersion: CODEX_RUNTIME_VERSIONS.cli, installedCliVersion: proof?.cliVersion ?? null,
       runtimeIdentityVerified: Boolean(proof), confinementVerified: Boolean(proof),
-      runtimeRevision: proof?.runtimeRevision ?? null,
+      runtimeRevision: proof?.runtimeRevision ?? null, updateIdentity: proof?.updateIdentity ?? null,
       catalogRevision: catalogReady ? catalog.catalogRevision : null,
       modelOptions: catalogReady ? catalog.modelOptions : [],
       modelDiscovery: catalogReady ? catalog.modelDiscovery : null };
@@ -702,6 +703,8 @@ export async function createCodexReadOnlyAdapter({ featureDir, coreDir = path.jo
       sessions.set(childId, { core, transport: launched.transport, jobId: job.jobId,
         // What this process was started from; never rewritten while it lives.
         runtimeRevision: proof.runtimeRevision,
+        // Without update evidence, and in a sandbox, only equality continues it.
+        launchedRuntime: hostAccess && proof.updateIdentity != null ? launchedRuntime(proof, trustedHost) : null,
         assignment: sessionAssignment, assignmentHolder,
         writerScopeController,
         currentCheckoutProof: targetMode === 'current-branch' ? checkoutWriterProof : null,
@@ -974,7 +977,7 @@ export async function createCodexReadOnlyAdapter({ featureDir, coreDir = path.jo
   }
 
   async function sendMessage({ childId, sessionId, jobId, text, onLocalWrite, verifyCurrentCheckout,
-    assertPromptRouteNotPaused, captureUsageArtifact, retainedCompactRevision }) {
+    assertPromptRouteNotPaused, captureUsageArtifact, retainedCompactRevision, verifyRuntimeUpdate = null }) {
     const session = sessions.get(childId);
     if (shuttingDown || !session || session.sessionId !== sessionId || session.jobId !== jobId ||
         session.turnSettled || session.cancelIntent) {
@@ -988,8 +991,11 @@ export async function createCodexReadOnlyAdapter({ featureDir, coreDir = path.jo
           if (!retainedCompactAvailable(compactBinding)) throw new Error("The original Codex ACP process is no longer available for compaction");
           if (!verifiedProof(await verifyRuntime({ fresh: false }))) throw new Error("Codex ACP runtime is unavailable before compaction");
         } else {
-          const proof = await runtimeProof({ fresh: false });
-          if (proof?.runtimeRevision !== session.runtimeRevision) throw new Error("Codex ACP runtime changed before prompt");
+          const launched = session.launchedRuntime;
+          const installed = launched === null ? null : verifiedProof(await verifyRuntime({ fresh: false }));
+          const updated = installed !== null && installed.runtimeRevision !== launched.runtimeRevision;
+          if (updated ? !await liveRuntimeCurrent(launched, installed, verifyRuntimeUpdate)
+            : (await runtimeProof({ fresh: false }))?.runtimeRevision !== session.runtimeRevision) throw new Error("Codex ACP runtime changed before prompt");
         }
         const observed = session.core.observe(jobId);
         if (!exactSelected(observed, session.modelConfigId, session.modelId) ||
@@ -1288,6 +1294,8 @@ export async function createCodexReadOnlyAdapter({ featureDir, coreDir = path.jo
     preparedInputs: true,
     readOnlyRole: runtimeRole, readinessCheck, discoverModelOptions, resolveTarget,
     createSession, resumeSession: witnessResume(resumeSession), forkSession, listNativeSessions, sendMessage, retainedCompactAvailable, setSessionEffort, turnControls, steerMessage, cancelTurn, cancel, shutdown,
+    ...liveRuntimeHooks({ liveSession: childId => shuttingDown ? null : sessions.get(childId),
+      observe: async () => verifiedProof(await verifyRuntime({ fresh: false })) }),
     // Observed only: the host compares the two before it sends a follow-up.
     sessionRuntime: async childId => {
       const session = sessions.get(childId);

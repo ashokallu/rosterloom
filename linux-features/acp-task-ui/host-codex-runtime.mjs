@@ -3,7 +3,7 @@ import { projectReadOnlyMount, attestProjectMount, currentCheckoutMountArgs } fr
 import { beginHeldWriterScope, createWriterJobGateFacility, createWriterJobRegistry,
   readScopeGateBytes } from "./host-writer-scope.mjs";
 import { bwrapBoundaryIndex } from "./host-bwrap-argv.mjs";
-import { TRUSTED_HOST_LAUNCH_READY } from "./host-trusted-host-access.mjs";
+import { normalizeRuntimeUpdateIdentity, TRUSTED_HOST_LAUNCH_READY } from "./host-trusted-host-access.mjs";
 import { hostRetainedRuntimeDigest, packageUpdateEvidence } from "./host-trusted-host-launch.mjs";
 import { assertSystemAdapterTree, CODEX_CODE_MODE_HOST_NAME, inspectSystemCodex,
   systemCodexIdentityDigest } from './host-codex-system.mjs';
@@ -386,6 +386,33 @@ async function codexLaunchUpdateAnchor(system, { home, sourceDigest }) {
   } catch { return null; } // Missing evidence requires a fresh grant after drift.
 }
 
+// Evidence for a session already live on this installation: the same account
+// digest and inputs as the launch anchor, with each package file named as a
+// component. Null when any of it is missing, which continues nothing.
+export async function codexUpdateIdentity(system, { home, sourceDigest }) {
+  if (!system || !SHA256.test(sourceDigest ?? "") || packageUpdateEvidence(system) === null) return null;
+  try {
+    const auth = path.join(home, '.codex/auth.json');
+    const account = await codexAccountDigest(auth);
+    if (!account) return null;
+    const files = [["adapter-package", system.adapterPackage, system.adapterTreeSha256],
+      ["adapter", system.adapter, system.adapterSha256], ["cli", system.cli, system.cliSha256],
+      ...(system.command === system.cli ? [] : [["command", system.command, system.commandSha256]]),
+      ...(system.codeModeHost ? [["code-mode-host", system.codeModeHost, system.codeModeHostSha256]] : [])];
+    const components = await Promise.all(files.map(async ([name, file, sha256]) => {
+      const info = await lstat(file);
+      if (name === "adapter-package" ? !info.isDirectory() : !info.isFile())
+        throw new Error('Codex installation changed');
+      return { name, path: file, slot: file, owner: info.uid, sha256 };
+    }));
+    return normalizeRuntimeUpdateIdentity({ account, components,
+      fixed: createHash('sha256').update(JSON.stringify({ sourceDigest, auth, root: system.root,
+        node: system.node, nodeSha256: system.nodeSha256, nodeVersion: system.nodeVersion,
+        bwrap: system.bwrap, bwrapSha256: system.bwrapSha256,
+        socat: system.socat, socatSha256: system.socatSha256 })).digest('hex') });
+  } catch { return null; }
+}
+
 // Project the observed system installation and adapter dependency tree into
 // a host launch descriptor. Runtime files are still the user's installation.
 export async function createObservedCodexTrustedHostRuntimeDescriptor({ proof, system, home, systemEnv }) {
@@ -394,14 +421,16 @@ export async function createObservedCodexTrustedHostRuntimeDescriptor({ proof, s
   // Minting without the account would look like a different launch and end
   // approvals for nothing. The registered route stays until the next refresh.
   if (updateAnchor === undefined) return null;
-  return codexDescriptor({ proof, files: { ...system, codex: system.cli }, home, systemEnv }, updateAnchor);
+  const updateIdentity = updateAnchor === null ? null
+    : await codexUpdateIdentity(system, { home, sourceDigest: proof.sourceDigest });
+  return codexDescriptor({ proof, files: { ...system, codex: system.cli }, home, systemEnv }, updateAnchor, updateIdentity);
 }
 
 export function createCodexTrustedHostRuntimeDescriptor(options = {}) {
   return codexDescriptor(options, null);
 }
 
-function codexDescriptor({ proof, files, home, systemEnv = process.env }, updateAnchor) {
+function codexDescriptor({ proof, files, home, systemEnv = process.env }, updateAnchor, updateIdentity = null) {
   if (!proof || proof.prerequisitesVerified !== true ||
       !SHA256.test(proof.sourceDigest ?? "") || !SHA256.test(proof.systemIdentityDigest ?? "") ||
       !SHA256.test(proof.runtimeRevision ?? "") ||
@@ -434,6 +463,7 @@ function codexDescriptor({ proof, files, home, systemEnv = process.env }, update
     schemaVersion: 1,
     agentKind: "codex-acp",
     ...(updateAnchor ? { updateAnchor, updatePackages } : {}),
+    ...(updateIdentity === null ? {} : { updateIdentity }),
     adapterVersion: proof.adapterVersion,
     cliVersion: proof.cliVersion,
     nodeVersion: proof.nodeVersion,
@@ -1042,6 +1072,15 @@ export function createCodexRuntime({ featureDir, coreDir = path.join(featureDir,
       ? { ok: false, reason: "Codex system installation changed or is incomplete; refresh models", descriptor: null }
       : { ok: true, reason: null, descriptor };
   }
-  return Object.freeze({ verifyRuntime, verifiedReadOnlyInputsIdentity,
+  // The proof is cached, but the account can change within its lifetime.
+  async function observeRuntime(observation) {
+    const proof = await verifyRuntime(observation);
+    const system = observedSystem;
+    if (proof?.prerequisitesVerified !== true || !system ||
+        systemCodexIdentityDigest(system) !== proof.systemIdentityDigest) return proof;
+    return Object.freeze({ ...proof,
+      updateIdentity: await codexUpdateIdentity(system, { home, sourceDigest: proof.sourceDigest }) });
+  }
+  return Object.freeze({ verifyRuntime: observeRuntime, verifiedReadOnlyInputsIdentity,
     createConfinedTransport, shutdown, nativeRuntimeIdentity, trustedHostRuntimeDescriptor });
 }

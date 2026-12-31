@@ -799,7 +799,7 @@ export function evaluateRuntimeUpdate(before, after, modelId = before?.modelId ?
 // may move with it wherever the launch names them; nothing else may.
 function sameLaunchAfterUpdate(before, after, modelId) {
   if (!evaluateRuntimeUpdate(before?.updateIdentity, after?.updateIdentity, modelId).ok) return false;
-  if (before.agentKind === 'claude-code' && !packageUpdateCompatible(before, after)) return false;
+  if (['claude-code', 'codex-acp'].includes(before.agentKind) && !packageUpdateCompatible(before, after)) return false;
   const shape = ({ updateIdentity: { components }, ...launch }) => {
     const moved = new Map(components.flatMap(entry =>
       [[entry.path, `component:${entry.name}`], [entry.sha256, `component:${entry.name}:sha256`]]));

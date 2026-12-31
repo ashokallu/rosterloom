@@ -274,8 +274,8 @@ duplicate. The host can try up to five times, normally waiting 30–45 seconds
 between retries and five minutes after the fourth attempt; it can hold earlier
 when delivery or cleanup is uncertain. If repair is held or exhausted, inspect
 the reason and current grant. For a resumable child, use `acp_send_child_task`
-with `resume_child_id`; an empty message reopens the same child without sending a
-prompt. The host reuses the saved session's agent, model, effort, target,
+with `resume_child_id`; an omitted or empty message reopens the same child
+without sending a prompt, so also omit `completion` and `intent_id`. The host reuses the saved session's agent, model, effort, target,
 workspace, access, write scope and settings where the current grant permits;
 supply only the child id, and never widen the saved write scope. Send a
 follow-up separately. Never automatically resume an owner's deliberate

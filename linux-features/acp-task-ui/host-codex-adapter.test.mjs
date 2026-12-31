@@ -771,6 +771,76 @@ test("a trusted Codex session names the owner's own history as its usage artifac
   }
 });
 
+test("a live trusted Codex session asks for update proof and stays on equality without evidence", async () => {
+  const { mkdirSync, mkdtempSync } = await import("node:fs");
+  const { tmpdir } = await import("node:os");
+  const ownerHome = mkdtempSync(path.join(tmpdir(), "codex-owner-home-"));
+  const projectRoot = mkdtempSync(path.join(tmpdir(), "codex-owner-project-"));
+  const configOptions = mode => [
+    { id: "mode", name: "Mode", type: "select", currentValue: mode,
+      options: [{ value: mode, name: mode === "agent-full-access" ? "Agent" : "Read only" }] },
+    { id: "model", name: "Model", category: "model", type: "select", currentValue: "gpt-6-luna",
+      options: [{ value: "gpt-6-luna", name: "Luna" }] },
+    { id: "effort", name: "Effort", category: "thought_level", type: "select", currentValue: "low",
+      options: [{ value: "low", name: "Low" }] },
+  ];
+  const makeTransport = mode => {
+    const pair = createInMemoryTransportPair();
+    pair.client.reap = async () => ({ status: "CONFIRMED_EMPTY" });
+    const wire = { send: frame => pair.agent.send(frame), close: reason => pair.agent.close(reason),
+      onMessage: handler => pair.agent.onMessage(frame => handler(frame)) };
+    const agent = new ScriptedAgent(wire, { handlers: {
+      initialize(frame, helpers) { helpers.sendResult(frame.id, { protocolVersion: 1,
+        agentCapabilities: { sessionCapabilities: { resume: {}, close: {} } } }); },
+      "session/new"(frame, helpers) { helpers.sendResult(frame.id,
+        { sessionId: "codex-owner-session", configOptions: configOptions(mode) }); },
+      "session/set_config_option"(frame, helpers) { helpers.sendResult(frame.id, { configOptions: configOptions(mode) }); },
+      "session/close"(frame, helpers) { helpers.sendResult(frame.id, {}); },
+    } });
+    return pair.client;
+  };
+  const digest = value => createHash("sha256").update(value).digest("hex");
+  const evidence = cli => ({ fixed: digest("fixed"), account: digest("account"),
+    components: [{ name: "cli", path: "/fixture/codex", slot: "/fixture/codex", owner: 1000, sha256: digest(cli) }] });
+  let installed = { updateIdentity: evidence("one") };
+  const adapter = await createCodexReadOnlyAdapter({ featureDir, coreDir,
+    runtimeRole: { roleId: "codex-readonly-contributor", runtimeRevision: revision },
+    verifyRuntime: async () => ({ prerequisitesVerified: true, runtimeRevision: revision, ...installed }),
+    resolveReadOnlyTarget: async () => "/workspace", shutdownRuntime: async () => ({ confirmedEmpty: true }),
+    ownerHome,
+    createConfinedTransport: async () => ({ confined: true, transport: makeTransport("read-only") }),
+    // A host launch has no private usage home: the CLI writes into the owner's
+    // own Codex history instead.
+    createTrustedHostTransport: async () => ({ confined: false,
+      hostAccess: { runHostCommands: true, readHost: true, writeHost: true },
+      transport: makeTransport("agent-full-access") }),
+  });
+  try {
+    await adapter.discoverModelOptions();
+    const ready = await adapter.readinessCheck();
+    const start = childId => adapter.createSession({ childId, parentTaskId: "task",
+      projectRoot, targetMode: "read-only", target: "/workspace",
+      selection: { modelId: "gpt-6-luna", effortId: "low", runtimeRevision: revision,
+        catalogRevision: ready.catalogRevision }, trustedHost: { selection: {} } });
+    const child = await start("proven");
+    const live = adapter.liveHostRuntime("proven");
+    assert.equal(live.hostAccess, true);
+    assert.deepEqual(live.updateIdentity, evidence("one"));
+    installed = {};
+    await start("unproven");
+    assert.equal(adapter.liveHostRuntime("unproven"), null, "no evidence was recorded at launch");
+    const updated = digest("two"), asked = [];
+    installed = { runtimeRevision: updated, updateIdentity: evidence("two") };
+    assert.deepEqual(await adapter.installedHostRuntime("proven"), { runtimeRevision: updated, updateIdentity: evidence("two") });
+    assert.deepEqual(await adapter.sessionRuntime("unproven"), { launched: revision, installed: updated });
+    await assert.rejects(adapter.sendMessage({ childId: "proven", sessionId: child.sessionId, jobId: child.jobId, text: "continue",
+      verifyRuntimeUpdate: async (...observation) => { asked.push(observation); return false; } }), /runtime changed before prompt/u);
+    assert.deepEqual(asked, [[updated, evidence("two")]]);
+  } finally {
+    await adapter.shutdown();
+  }
+});
+
 test("Codex confirms a cancel that lands during the usage capture instead of latching the session", async () => {
   const usageHome = "/host/codex-usage-root";
   const configOptions = () => [

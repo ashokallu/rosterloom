@@ -375,11 +375,11 @@ for (const councilRole of ["workhorse", "investigator", "code-reviewer"]) test(`
   };
 
   const earlyReceipt = await mcpCall({ ...params, completion: "dispatch", inputs: [],
-    intentId: `intent_${councilRole}_early_receipt`, sourceCallId: `${councilRole}-early-receipt` });
+    intentId: `bad/${councilRole}`, sourceCallId: `${councilRole}-early-receipt` });
   assert.equal(earlyReceipt.success, false);
   const earlyBody = JSON.parse(earlyReceipt.contentItems[0].text);
-  assert.equal(earlyBody.code, "dispatch-lifetime-unsupported", earlyBody.error);
-  assert.equal(starts, 0, "a writable dispatch receipt must fail before creating a session");
+  assert.equal(earlyBody.delivery, "not-dispatched", earlyBody.error);
+  assert.equal(starts, 0, "naming dispatch completion does not excuse a malformed intent");
 
   if (councilRole === "investigator" || councilRole === "code-reviewer") {
     const refused = [
@@ -402,8 +402,10 @@ for (const councilRole of ["workhorse", "investigator", "code-reviewer"]) test(`
     }
   }
 
-  const frame = await mcpCall(params);
+  // A writer's receipt waits for settlement even when dispatch is named.
+  const frame = await mcpCall({ ...params, completion: "dispatch" });
   assert.equal(frame.success, true, frame.contentItems?.[0]?.text);
+  assert.notEqual(JSON.parse(frame.contentItems[0].text).completion, "dispatch");
   assert.equal(starts, 1);
   assert.equal(calls, 1);
   assert.equal(diagnosticResult?.ok, true, 'the selected diagnostics category is usable during the writable prompt');
