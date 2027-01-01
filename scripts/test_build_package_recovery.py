@@ -153,5 +153,35 @@ class RecoveryTests(unittest.TestCase):
         (root/'verification.json').write_text('{}')
         with self.assertRaises(ValueError):recovery.publish_receipts(runner,root,receipts,None)
 
+    def test_recovery_rerun_accepts_a_copy_replaced_by_its_manifest_and_refuses_a_changed_one(self):
+        from types import SimpleNamespace
+        import contextlib
+        import json
+        run=self.fixture();(run/'package-recovery').mkdir()
+        deb=run/'built.deb';deb.write_bytes(b'package')
+        plan=dict(pin=dict(commit='a'),run=str(run),packageRoot=str(run/'gone'),work=str(run/'work'),deb=str(deb))
+        (run/'plan.json').write_text(json.dumps(plan))
+        manifest=run/'verified-payload-manifest.json';manifest.write_text('[["opt",{}]]')
+        package=dict(sha256=artifacts.digest(deb),packageTreeSha256=artifacts.digest(manifest))
+        values={'package.json':package,'package-recovery/accepted.json':{},'package-guard.json':{},
+            'verification-reclaim.json':dict(ok=True,stage='verification-reclaim',planSha256=artifacts.digest(run/'plan.json'),
+                packageTreeSha256=package['packageTreeSha256'])}
+        for name,value in values.items():(run/name).write_text(json.dumps(value))
+        node=run/'node';node.write_bytes(b'node')
+        spec=dict(runDirectory=str(run),sourceCommit='a',code={},inputs={},node=dict(file=str(node),sha256=artifacts.digest(node)))
+        runner=SimpleNamespace(ROOT=run,require_build_terminal=lambda:None,digest=artifacts.digest,
+            private_json=lambda value:value,load=lambda p:json.loads(Path(p).read_text()),verify_spec=lambda *a,**k:None,
+            owner_command=lambda *a,**k:SimpleNamespace(stdout=''),
+            artifact_module=lambda:SimpleNamespace(configure=lambda spec:None,verification_reclaimed=artifacts.verification_reclaimed))
+        def rerun():
+            output=io.StringIO()
+            with patch.object(recovery.os,'geteuid',return_value=0),patch.object(recovery,'storage_only_stop'),\
+                 contextlib.redirect_stdout(output):
+                recovery.recover(runner,spec,dict(packageSha256=package['sha256']),True)
+            return json.loads(output.getvalue())['state']
+        self.assertEqual(rerun(),'PACKAGE_RECOVERY_ALREADY_VERIFIED')
+        deb.write_bytes(b'changed')
+        with self.assertRaises(ValueError):rerun()
+
 
 if __name__=='__main__':unittest.main()

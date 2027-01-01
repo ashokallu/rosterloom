@@ -18,15 +18,20 @@ test('init CLI accepts both managed roots and preserves path and empty-run guard
     assert(Buffer.byteLength(path.join(run, 't')) <= 50);
     return run;
   }
-  function invoke(run, reason, env = process.env) {
+  const fixture = new URL('./build-terminal.test-helpers.mjs', import.meta.url).href;
+  function invoke(run, reason, env = process.env, scenario = 'ready') {
     const args = ['init', '--run', run];
     for (const name of ['upstream-deb', 'signed-dir', 'reference-app', 'reference-deb', 'prebuilt-root', 'asar-bin', 'updater'])
       args.push('--' + name, '/unused-build-input');
     // Stop at the next independent argument boundary, before Git, signed-input
     // inspection or materialization. This exercises the actual CLI path gate.
     args.push('--features', 'relative-feature-config');
-    const result = spawnSync(process.execPath, [new URL('../build-workflow.mjs', import.meta.url).pathname, ...args],
-      { env, encoding: 'utf8', timeout: 10000 });
+    const cli = [new URL('../build-workflow.mjs', import.meta.url).pathname, ...args];
+    // Without the fixture, a new session has no controlling terminal anywhere.
+    const [command, argv] = scenario ? [process.execPath, ['--import', fixture, ...cli]] :
+      ['setsid', ['--wait', process.execPath, ...cli]];
+    const result = spawnSync(command, argv, { encoding: 'utf8', timeout: 10000,
+      env: scenario ? { ...env, BUILD_TERMINAL_FIXTURE: scenario } : env });
     assert.ifError(result.error);
     assert.equal(result.signal, null);
     assert.equal(result.status, 1, result.stderr);
@@ -34,6 +39,8 @@ test('init CLI accepts both managed roots and preserves path and empty-run guard
     assert.equal(JSON.parse(result.stderr.trim()).reason, reason, result.stderr);
   }
   const durableRun = emptyRun(durable);
+  invoke(durableRun, 'BUILD_INTEGRATED_TERMINAL_REQUIRED', process.env, null);
+  invoke(durableRun, 'BUILD_AUDIT_REQUIRED:audit-helper-outdated', process.env, 'outdated-audit');
   invoke(durableRun, 'BUILD_ABSOLUTE_PATH_REQUIRED');
   invoke(durableRun, 'BUILD_ABSOLUTE_PATH_REQUIRED', { ...process.env, XDG_CACHE_HOME: path.join(durableRun, 'missing') });
   const newRun = emptyRun(durable); fs.rmdirSync(newRun);

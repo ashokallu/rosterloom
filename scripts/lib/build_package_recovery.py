@@ -223,6 +223,15 @@ def recover(runner, spec_file, request_file, approved, check_only=False):
     storage_only_stop(runner.load(run/'package-guard.json'))
     artifacts = runner.artifact_module(); artifacts.configure(spec)
     stage, verification = Path(plan['packageRoot']), Path(plan['work'])/'verify'
+    if not stage.exists() and (run/'package-recovery/accepted.json').exists():
+        # A later successful handoff may have replaced the tree with its manifest.
+        package = runner.load(run/'package.json')
+        if artifacts.verification_reclaimed(run, package):
+            if not runner.digest(plan['deb']) == package['sha256'] == request['packageSha256']:
+                raise ValueError('Recovery package digest differs from approved input')
+            print(json.dumps({'state':'PACKAGE_RECOVERY_ALREADY_VERIFIED','package':plan['deb'],
+                             'sha256':package['sha256'],'providerModelPrompts':0,'installed':False}),flush=True)
+            return
     if stage.exists() == verification.exists():
         raise ValueError('Expected exactly one package staging/verification tree')
     source = stage if stage.exists() else verification

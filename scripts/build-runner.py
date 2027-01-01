@@ -274,7 +274,7 @@ def checked_receipt(spec, stage, allow_removed=False):
         if stage == "build-app":
             return allow_removed or (Path(plan["app"]).exists() and artifacts.tree(plan["app"]) == receipt.get("appTreeSha256"))
         package = load(run / "package.json")
-        return artifacts.tree(Path(plan["work"]) / "verify") == package["packageTreeSha256"]
+        return artifacts.verification_intact(run, package)
     return True
 
 

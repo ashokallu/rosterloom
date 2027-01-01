@@ -84,6 +84,32 @@ class BuildRunnerTests(unittest.TestCase):
         with self.assertRaisesRegex(AssertionError,'reappeared'):
             artifacts.construction_already_removed(record,'package.deb',verification,[target])
 
+    def reclaim_verification(self,run):
+        live=run/'work/verify'
+        script="const{treeManifest}=await import(process.argv[1]);process.stdout.write(treeManifest(process.argv[2]))"
+        manifest=subprocess.check_output([shutil.which('node'),'--input-type=module','-e',script,
+            (ROOT/'scripts/lib/build-workflow.mjs').as_uri(),str(live)])
+        (run/'verified-payload-manifest.json').write_bytes(manifest)
+        (run/'verification-reclaim.json').write_text(json.dumps(dict(ok=True,stage='verification-reclaim',
+            planSha256=artifacts.digest(run/'plan.json'),
+            packageTreeSha256=artifacts.digest(run/'verified-payload-manifest.json'))))
+        shutil.rmtree(live)
+
+    def test_reclaimed_verification_requires_its_bound_manifest(self):
+        run=self.root/'reclaimed';live=run/'work/verify';live.mkdir(parents=True)
+        (live/'payload').write_bytes(b'payload');(run/'plan.json').write_text('{}')
+        artifacts.NODE=shutil.which('node')
+        with patch.object(artifacts,'owner_output',side_effect=lambda args:subprocess.check_output([str(a) for a in args],text=True)):
+            package=dict(packageTreeSha256=artifacts.tree(live))
+            self.assertTrue(artifacts.verification_intact(run,package))
+            self.assertFalse(artifacts.verification_reclaimed(run,package))
+            self.reclaim_verification(run)
+            self.assertTrue(artifacts.verification_intact(run,package))
+            (run/'verified-payload-manifest.json').write_text('[]')
+            with self.assertRaises(AssertionError):artifacts.verification_intact(run,package)
+            (run/'verification-reclaim.json').unlink()
+            with self.assertRaises(subprocess.CalledProcessError):artifacts.verification_intact(run,package)
+
     def test_real_postcleanup_resume_preserves_external_aliases_and_deduplicates_closed_groups(self):
         run=self.root/'run';old=self.root/'old';verification=run/'work/verify';prior=old/'work/verify'
         for folder in [verification,prior,run/'t',self.root/'state']:folder.mkdir(parents=True)
@@ -118,6 +144,14 @@ class BuildRunnerTests(unittest.TestCase):
         self.assertEqual(external.read_bytes(),b'external alias payload')
         receipt=json.loads((run/'verification-deduplication.json').read_text())
         self.assertEqual(receipt['protectedExternalInodes'],1);self.assertEqual(receipt['skippedProtectedFiles'],2)
+        # The previous build's successful handoff may already have removed its copy.
+        (old/'plan.json').write_text('{}');self.reclaim_verification(old)
+        for name in ['verification-deduplication.json','capacity-after-construction-cleanup.json']:(run/name).unlink()
+        with patch.object(artifacts,'bind'),patch.object(artifacts,'verify_plan',return_value=True),\
+             patch.object(artifacts,'audit',return_value={}),patch.object(artifacts,'inventory'),\
+             patch.object(artifacts,'owner_output',side_effect=output):
+            artifacts.execute('post',spec)
+            self.assertTrue(artifacts.verify_postcleanup(spec))
 
     def test_postcleanup_recovery_is_bounded_and_does_not_rebuild_or_repeat_removal(self):
         self.enterContext(patch.object(runner, 'require_build_terminal'))
@@ -443,7 +477,9 @@ class BuildRunnerTests(unittest.TestCase):
             artifacts.execute('pre',spec)
         self.assertFalse(target.exists());self.assertTrue(deb.is_symlink());self.assertEqual(deb.read_bytes(),b'retained package')
         self.assertTrue(artifacts.verify_precleanup(spec))
-        # A subsequent build reuses the already retained package and its link.
+        # A subsequent build reuses the already retained package and its link,
+        # even when the earlier handoff replaced its copy with the manifest.
+        self.reclaim_verification(old)
         next_state=cache/'second-state';next_state.mkdir()
         second=dict(spec,stateDirectory=str(next_state),runDirectory=str(cache/'second'),initialCleanup=[])
         with patch.object(artifacts,'audit',side_effect=lambda paths:real_audit(paths,processes=[os.getpid()])),\

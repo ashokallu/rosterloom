@@ -51,14 +51,18 @@ export function assertAbsent(file) {
   try { fs.lstatSync(file); } catch (error) { if (error.code === 'ENOENT') return; throw error; }
   throw Error('BUILD_OUTPUT_ALREADY_EXISTS');
 }
-export function isManagedBuildRun(run, repo) {
+export function managedBuildRoots() {
   const home = process.env.HOME;
   const cacheHome = process.env.XDG_CACHE_HOME || (home && path.join(home, '.cache'));
-  if (!cacheHome || !path.isAbsolute(run ?? '') || path.normalize(run) !== run ||
-      run === repo || run.startsWith(repo + path.sep)) return false;
+  if (!cacheHome) return [];
   const roots = [path.join(cacheHome, 'codex-desktop-dev')];
   if (home) roots.push(path.join(home, '.local/state/codex-builds'));
-  return roots.some(root => fs.existsSync(root) && fs.realpathSync(root) === root && run.startsWith(root + path.sep));
+  return roots;
+}
+export function isManagedBuildRun(run, repo) {
+  if (!path.isAbsolute(run ?? '') || path.normalize(run) !== run ||
+      run === repo || run.startsWith(repo + path.sep)) return false;
+  return managedBuildRoots().some(root => fs.existsSync(root) && fs.realpathSync(root) === root && run.startsWith(root + path.sep));
 }
 export function assertPlanPaths(plan, repo) {
   privateDirectory(plan.run); privateDirectory(plan.tmp); privateDirectory(plan.work);
@@ -337,14 +341,21 @@ export function treeFiles(root, { omitTop = [] } = {}) {
   return files;
 }
 export function compareTrees(left, right, options) {
-  const a = treeFiles(left, options), b = treeFiles(right, options), mismatches = [];
+  return compareFiles(treeFiles(left, options), treeFiles(right, options));
+}
+export function compareFiles(a, b) {
+  const mismatches = [];
   for (const file of new Set([...a.keys(), ...b.keys()]))
     if (JSON.stringify(a.get(file)) !== JSON.stringify(b.get(file))) mismatches.push(file);
   if (!a.size || !b.size) throw Error('BUILD_PAYLOAD_EMPTY');
   return { passed: mismatches.length === 0, expectedFiles: a.size, actualFiles: b.size, mismatches };
 }
+// The exact bytes a tree digest covers, so a saved manifest proves itself.
+export function treeManifest(root, options) {
+  return JSON.stringify([...treeFiles(root, options)].sort(([a], [b]) => a.localeCompare(b)));
+}
 export function treeDigest(root, options) {
-  return sha256(JSON.stringify([...treeFiles(root, options)].sort(([a], [b]) => a.localeCompare(b))));
+  return sha256(treeManifest(root, options));
 }
 export function requireReceipt(receipt, { planSha256, sourceCommit, stage }) {
   if (receipt?.schemaVersion !== 1 || receipt.ok !== true || receipt.stage !== stage ||

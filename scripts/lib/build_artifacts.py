@@ -220,6 +220,19 @@ def verify_plan(spec):
     owner_output([spec['node']['file'], '--input-type=module', '-e', "import fs from 'node:fs';const{assertPlanPaths}=await import(process.argv[1]);assertPlanPaths(JSON.parse(fs.readFileSync(process.argv[2])),process.argv[3]);", module, file, spec['repository']])
     return True
 
+def verification_reclaimed(run, package):
+    """Whether a successful handoff replaced the unpacked copy with its manifest."""
+    run = pathlib.Path(run)
+    record_file, manifest = run / 'verification-reclaim.json', run / 'verified-payload-manifest.json'
+    if not record_file.exists():
+        return False
+    record = read_json(record_file)
+    assert record.get('ok') is True and record.get('stage') == 'verification-reclaim' and record.get('planSha256') == digest(run / 'plan.json') and record.get('packageTreeSha256') == package['packageTreeSha256'] and not manifest.is_symlink() and digest(manifest) == package['packageTreeSha256'], 'Reclaimed verification evidence changed'
+    return True
+
+def verification_intact(run, package):
+    return verification_reclaimed(run, package) or tree(pathlib.Path(run) / 'work/verify') == package['packageTreeSha256']
+
 def verify_precleanup(spec):
     configure(spec)
     result = EVID / 'precleanup-result.json'
@@ -244,7 +257,7 @@ def verify_postcleanup(spec):
         return False
     plan = read_json(RUN / 'plan.json')
     package = read_json(RUN / 'package.json')
-    return digest(pathlib.Path(plan['deb'])) == package['sha256'] and tree(pathlib.Path(plan['work']) / 'verify') == package['packageTreeSha256'] and (not pathlib.Path(plan['app']).exists()) and (not pathlib.Path(plan['packageRoot']).exists())
+    return digest(pathlib.Path(plan['deb'])) == package['sha256'] and verification_intact(RUN, package) and (not pathlib.Path(plan['app']).exists()) and (not pathlib.Path(plan['packageRoot']).exists())
 
 def protected_hardlink_inodes(allpaths):
     protected = set()
@@ -289,7 +302,7 @@ def verify_npm_cache(spec):
 
 def retain_previous_package():
     oldpkg = read_json(OLD / 'package.json')
-    assert tree(OLD / 'work/verify') == oldpkg['packageTreeSha256']
+    assert verification_intact(OLD, oldpkg)
     olddeb = pathlib.Path(read_json(OLD / 'plan.json')['deb'])
     recovery = RECOVERY / olddeb.name
     assert olddeb.is_file() and digest(olddeb) == oldpkg['sha256']
@@ -389,8 +402,9 @@ def execute(mode, spec):
             save(result_file, dict(state='BUILD_CONSTRUCTION_REMOVED', targets=rows, reclaimedBytes=free() - before, freeAfterBytes=free(), keptPackage=p['deb'], keptVerification=str(verification)))
         oldverify = OLD / 'work/verify'
         oldpkg = read_json(OLD / 'package.json')
-        assert tree(oldverify) == oldpkg['packageTreeSha256']
-        roots = [oldverify, verification]
+        assert verification_intact(OLD, oldpkg)
+        oldpresent = not verification_reclaimed(OLD, oldpkg)
+        roots = [oldverify, verification] if oldpresent else [verification]
         proof = audit(roots)
         groups = {}
         allpaths = {}
@@ -423,7 +437,7 @@ def execute(mode, spec):
                 os.link(anchor, tmp)
                 os.replace(tmp, q)
                 linked.append(dict(path=str(q), anchor=str(anchor), originalMtimeNs=s.st_mtime_ns, sharedMtimeNs=anchor.stat().st_mtime_ns))
-        assert tree(oldverify) == oldpkg['packageTreeSha256'] and tree(verification) == pkg['packageTreeSha256']
+        assert (not oldpresent or tree(oldverify) == oldpkg['packageTreeSha256']) and tree(verification) == pkg['packageTreeSha256']
         dedup_file = RUN / 'verification-deduplication.json'
         if dedup_file.exists():
             assert read_json(dedup_file)['newTreeSha256'] == pkg['packageTreeSha256']

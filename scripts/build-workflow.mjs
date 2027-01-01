@@ -7,14 +7,14 @@ import os from 'node:os';
 import { execFileSync, spawnSync } from 'node:child_process';
 import { createRequire } from 'node:module';
 import { sha256, fileHash, readJson, writeNew, sourcePin, assertSourcePin, git,
-  captureHelpers, assertHelpers, assertUpdaterFresh, projectCapacity, compareTrees, treeDigest, requireReceipt,
+  captureHelpers, assertHelpers, assertUpdaterFresh, projectCapacity, compareFiles, compareTrees, treeDigest, treeFiles, requireReceipt,
   privateDirectory, assertAbsent, assertPlanPaths, isManagedBuildRun, assertSourceFreshness } from './lib/build-workflow.mjs';
 import { assertDesktopClosed, selectBuildRuntime } from './lib/desktop-process-ownership.mjs';
 import { inspectAcpBuildVersions } from './lib/acp-build-versions.mjs';
 import { checkAcpRefresh } from './lib/acp-refresh-gate.mjs';
 import { trackAcpUpgrades } from './lib/acp-upgrade-cleanup.mjs';
 import { shellQuote } from './lib/build-workflow.mjs';
-import { cleanupSummary, reclaimBuildScratch } from './lib/build-cleanup.mjs';
+import { cleanupSummary, reclaimBuildScratch, reclaimedVerification, reclaimVerification } from './lib/build-cleanup.mjs';
 import { captureCliArtifactEvidence, reclaimCliArtifacts } from './lib/cli-artifact-cleanup.mjs';
 
 const require = createRequire(import.meta.url);
@@ -143,6 +143,15 @@ export function nextBuildCapacity(plan, inspect = options => space.buildReport(o
       referenceApp, referenceDeb: plan.deb, prebuiltRoot: path.join(referenceApp, 'update-builder') };
     // Retained construction copies occupy disk; they are not reusable output for the next build.
     for (const file of [root, next.app, next.packageRoot, next.deb]) assertAbsent(file);
+    const reclaimed = reclaimedVerification(plan);
+    if (reclaimed) {
+      // The payload was measured before removal; only availability can move.
+      const disk = fs.statfsSync(plan.run);
+      const projection = projectCapacity(reclaimed.record.capacityStages.map(row => ({ ...row,
+        availableBytes: disk.bavail * disk.bsize, availableInodes: disk.ffree })));
+      return { passed: projection.passed, projection, reports, measuredFrom: 'verification-reclaim',
+        cleanupAuthorized: false };
+    }
     const projection = fullChainCapacity(next, request => {
       const report = inspect(request); reports.push(report); return report;
     }, allocation, inodeAllocation);
@@ -279,11 +288,45 @@ async function worker(plan, stage) {
   } else throw Error('BUILD_WORKER_UNKNOWN');
 }
 
+export function installedParity(plan, pkg, installedRoot) {
+  let reclaimed = null, damaged;
+  try { reclaimed = reclaimedVerification(plan); } catch (error) { damaged = error; }
+  if (reclaimed) {
+    const prefix = 'opt/rosterloom/';
+    return compareFiles(new Map([...reclaimed.files].filter(([file]) => file.startsWith(prefix))
+      .map(([file, entry]) => [file.slice(prefix.length), entry])), treeFiles(installedRoot));
+  }
+  // An intact copy still proves the payload when its saved manifest does not.
+  const verifiedRoot = path.join(plan.work, 'verify');
+  if (!fs.existsSync(verifiedRoot)) throw damaged ?? Error('BUILD_VERIFIED_PAYLOAD_MISSING');
+  // The open directory makes a concurrent handoff's process audit see this reader.
+  const reader = fs.openSync(verifiedRoot, 'r');
+  try {
+    if (treeDigest(verifiedRoot) !== pkg.packageTreeSha256) throw damaged ?? Error('BUILD_VERIFIED_PAYLOAD_CHANGED');
+    return compareTrees(path.join(verifiedRoot, 'opt/rosterloom'), installedRoot);
+  } finally { fs.closeSync(reader); }
+}
+
+// A failed check, such as one run before installing, stays as evidence and may
+// be retried. A passed, unsettled or latched check may not.
+export function archiveFailedInstalledCheck(plan) {
+  const file = name => path.join(plan.run, name), guard = 'installed-guard.json';
+  const names = ['installed.log', 'installed-code-parity.json', guard].filter(name => fs.existsSync(file(name)));
+  if (fs.existsSync(file('installed.json'))) throw Error('BUILD_INSTALLED_CHECK_ALREADY_PASSED');
+  if (!names.length) return null;
+  if (!names.includes(guard)) throw Error('BUILD_INSTALLED_CHECK_UNSETTLED');
+  const report = readJson(file(guard));
+  if (report.state !== 'invalid-request' && (report.attention_required !== false ||
+      report.process_group_empty !== true || report.residual_process_count !== 0)) throw Error('BUILD_GUARD_STOP_LATCHED');
+  const archive = fs.mkdtempSync(file('installed-failed-'));
+  // The guard report moves last, so an interrupted archive can resume.
+  for (const name of names) fs.renameSync(file(name), path.join(archive, name));
+  return archive;
+}
+
 async function installedCheck(plan) {
   assertRuntimeChoice(plan, true);
-  const pkg = checkpoint(plan, 'package'), verifiedRoot = path.join(plan.work, 'verify');
-  if (treeDigest(verifiedRoot) !== pkg.packageTreeSha256) throw Error('BUILD_VERIFIED_PAYLOAD_CHANGED');
-  const parity = compareTrees(path.join(verifiedRoot, 'opt/rosterloom'), '/opt/rosterloom');
+  const parity = installedParity(plan, checkpoint(plan, 'package'), '/opt/rosterloom');
   writeNew(path.join(plan.run, 'installed-code-parity.json'), parity);
   if (!parity.passed) throw Error('BUILD_INSTALLED_CODE_MISMATCH');
   const info = readJson('/opt/rosterloom/.codex-linux/build-info.json');
@@ -450,6 +493,11 @@ export async function main(argv) {
     const cleanup = reclaimBuildScratch(plan, { repo: repository, checkpoint: stage => checkpoint(plan, stage) });
     const cliArtifacts = reclaimCliArtifacts(repository, plan.helpers.find(row => row.id === 'structured-decisions'),
       plan.cliArtifactEvidence);
+    // Payload sizes need the unpacked copy; free space is measured again below.
+    const verification = reclaimVerification(plan, { repo: repository, checkpoint: stage => checkpoint(plan, stage),
+      capacity: nextBuildCapacity(plan) });
+    cleanup.targets.push(verification);
+    cleanup.performed ||= verification.outcome === 'removed';
     const cleanupFile = path.join(evidence, 'cleanup.json');
     writeNew(cleanupFile, { schemaVersion: 1, stage: 'handoff-cleanup', planSha256: plan.digest,
       sourceCommit: plan.pin.commit, ...cleanup, cliArtifacts });
@@ -461,6 +509,7 @@ export async function main(argv) {
       package: plan.deb, sha256: verified.packageSha256, installedAcceptance: 'pending',
       nextBuildStorageReady: nextBuild.passed, nextBuildCapacityEvidence: capacityFile,
       cleanupEvidence: cleanupFile, cliArtifacts,
+      verificationCleanup: verification.outcome,
       ...cleanupSummary(cleanup.targets, cliArtifacts),
       ...install,
       installedCheckCommand: `node scripts/build-workflow.mjs installed-check --plan ${shellQuote(file)}`,
@@ -468,6 +517,7 @@ export async function main(argv) {
     if (!nextBuild.passed) throw Error('BUILD_NEXT_BUILD_CAPACITY_HELD');
   } else if (command === 'installed-check') {
     checkpoint(plan, 'verification');
+    archiveFailedInstalledCheck(plan);
     const output = path.join(plan.run, 'installed-check-work');
     if (!fs.existsSync(output)) fs.mkdirSync(output, { mode: 0o700 });
     privateDirectory(output);

@@ -190,16 +190,26 @@ package just produced. Before handing off, perform authorized eligible cleanup
 under the gates above, then measure the full next app/package/verification chain
 with its mandatory byte and inode reserves. Never count retained construction
 copies as reusable future output or subtract hypothetical cleanup from usage.
-Preserve the verified extraction until installed checks no longer require it.
+Keep the unpacked verification copy through verification and finalization.
+If either fails, leave the copy in place for diagnosis.
 
 Use `node scripts/build-workflow.mjs handoff --plan <plan.json>` after finalization.
 After verifying the installer and preparing APT access, handoff automatically
 checks this run's app assembly, package staging directory and temporary files
-for removal before measuring capacity. It retains the installer, verification
-extraction, source and receipts. Inspect `cleanup.json` beside `capacity.json`
-for removed, absent, skipped or partially removed targets. Incomplete process
-visibility prevents removal. Never elevate the Node handoff or purge the shared
-cache.
+for removal. After measuring payload sizes, the handoff checks the unpacked
+verification copy (`work/verify`) for removal. Before deleting any of it,
+save the verified file manifest and capacity measurements so installed checks
+and recovery still work. Measure free space again after cleanup. Preserve
+the latest `.deb`, its APT copy, source and receipts.
+
+Use the installed app or another durable input for the next build's reference
+app and prebuilt helpers. Do not point either at a disposable verification copy.
+
+Inspect `cleanup.json` beside `capacity.json` for removed, absent or retained
+targets. If a live process, another unfinished
+build, changed files or incomplete process visibility prevents removal,
+resolve the cause and repeat the handoff. Never elevate the Node handoff or
+purge the shared cache.
 
 The handoff runs as the build owner. If Linux denies access to process
 references, the handoff can request a fresh, read-only check from a trusted
