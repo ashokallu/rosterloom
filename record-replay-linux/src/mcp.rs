@@ -979,13 +979,16 @@ fn message_json(command: &str, message: impl Into<String>) -> Json<ToolResponse>
 }
 
 fn default_session_dir() -> PathBuf {
-    crate::runtime_status::runtime_root()
-        .join("event_stream")
-        .join(format!(
-            "{}-{}",
-            chrono::Utc::now().format("%Y%m%dT%H%M%S%.3fZ"),
-            std::process::id()
-        ))
+    // Keep default sessions next to an explicitly configured status file, so one
+    // override moves both out of an unwritable runtime root.
+    let root = crate::runtime_status::status_path_override()
+        .and_then(|path| path.parent().map(Path::to_path_buf))
+        .unwrap_or_else(crate::runtime_status::runtime_root);
+    root.join("event_stream").join(format!(
+        "{}-{}",
+        chrono::Utc::now().format("%Y%m%dT%H%M%S%.3fZ"),
+        std::process::id()
+    ))
 }
 
 fn expand_path(value: &str) -> PathBuf {
@@ -1146,6 +1149,51 @@ mod tests {
             )
         );
 
+        match previous {
+            Some(path) => std::env::set_var("CODEX_RECORD_REPLAY_STATUS_PATH", path),
+            None => std::env::remove_var("CODEX_RECORD_REPLAY_STATUS_PATH"),
+        }
+    }
+
+    #[test]
+    fn unusable_status_path_override_moves_neither_status_nor_sessions() {
+        let _guard = env_guard();
+        let previous = std::env::var_os("CODEX_RECORD_REPLAY_STATUS_PATH");
+        let root = crate::runtime_status::runtime_root();
+        for unusable in ["relative/status.json", "/"] {
+            std::env::set_var("CODEX_RECORD_REPLAY_STATUS_PATH", unusable);
+
+            assert_eq!(
+                crate::runtime_status::status_path(),
+                root.join("codex-record-replay").join("status.json")
+            );
+            assert_eq!(
+                default_session_dir().parent(),
+                Some(root.join("event_stream").as_path())
+            );
+        }
+        match previous {
+            Some(path) => std::env::set_var("CODEX_RECORD_REPLAY_STATUS_PATH", path),
+            None => std::env::remove_var("CODEX_RECORD_REPLAY_STATUS_PATH"),
+        }
+    }
+
+    #[test]
+    fn default_session_dir_follows_absolute_status_path_override() {
+        let _guard = env_guard();
+        let temp = tempfile::tempdir().unwrap();
+        let previous = std::env::var_os("CODEX_RECORD_REPLAY_STATUS_PATH");
+        std::env::set_var(
+            "CODEX_RECORD_REPLAY_STATUS_PATH",
+            temp.path().join("status.json"),
+        );
+
+        let session_dir = default_session_dir();
+
+        assert_eq!(
+            session_dir.parent(),
+            Some(temp.path().join("event_stream").as_path())
+        );
         match previous {
             Some(path) => std::env::set_var("CODEX_RECORD_REPLAY_STATUS_PATH", path),
             None => std::env::remove_var("CODEX_RECORD_REPLAY_STATUS_PATH"),

@@ -499,3 +499,29 @@ test("rebinding waits for a Send that is still in flight", async () => {
   prepare.resolve({ error: "stopped" });
   await assert.rejects(send);
 });
+
+test("a composer redraw with the same project is not a picker change", async () => {
+  const f = fixture();
+  await f.settle();
+  let events = 0;
+  f.mount.isConnected = true;
+  f.document.dispatchEvent = () => { events += 1; };
+  const entry = (projectRoot) => f.picker.Entry({ jsx: (_, props) => props, taskId: TASK, projectRoot,
+    projectScope: "project", submitKey() {} });
+  let previous = entry(OLD);
+  previous.ref(f.mount);
+  await f.settle();
+  events = 0;
+  for (let render = 0; render < 20; render += 1) {
+    const next = entry(OLD);
+    previous.ref(null);
+    next.ref(f.mount);
+    previous = next;
+    await f.settle();
+  }
+  assert.equal(events, 0, "typing redraws do not fan out to every activity panel");
+  previous.ref(null);
+  entry(NEW).ref(f.mount);
+  await f.settle();
+  assert.ok(events > 0, "a real project change still announces itself");
+});

@@ -1367,8 +1367,9 @@ test("update-builder omits test-only files without changing private features or 
   const omitted = ["test.js", "nested/example.test.js", "nested/example.test.mjs",
     "nested/example.test-helpers.js", "nested/example.test-helpers.mjs",
     "nested/example.fixture.js", "nested/example.fixture.mjs",
+    "nested/example-bench.js", "nested/example-bench.mjs",
     "fixtures/input.json", "nested/fixtures/input.json"];
-  const retained = ["patch.js", "nested/runtime.js", "fixtures.json", "nested/tests/runtime.js"];
+  const retained = ["patch.js", "nested/workbench.js", "nested/runtime.js", "fixtures.json", "nested/tests/runtime.js"];
   const original = new Map();
   for (const relative of trees) {
     const dir = path.join(source, relative);

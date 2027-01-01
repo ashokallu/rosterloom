@@ -152,7 +152,8 @@ remove_update_builder_test_files() {
     find "$1" -mindepth 1 \
         \( -name test.js -o -name '*.test.js' -o -name '*.test.mjs' \
            -o -name '*.test-helpers.js' -o -name '*.test-helpers.mjs' \
-           -o -name '*.fixture.js' -o -name '*.fixture.mjs' -o -name fixtures \) \
+           -o -name '*.fixture.js' -o -name '*.fixture.mjs' \
+           -o -name '*-bench.js' -o -name '*-bench.mjs' -o -name fixtures \) \
         -prune -exec rm -rf -- {} +
 }
 

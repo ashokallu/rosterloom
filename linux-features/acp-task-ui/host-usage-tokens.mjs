@@ -247,6 +247,8 @@ export async function runBoundedUsageCapture(limiter, read, { workDeadlineMs = n
   const work = new AbortController();
   const bounded = (value) => Number.isSafeInteger(value) && value > 0;
   const queueTimer = bounded(queueDeadlineMs) ? setTimeout(() => queued.abort(), queueDeadlineMs) : null;
+  // A capture that only waits for its turn must not keep a closing host alive.
+  queueTimer?.unref?.();
   let workTimer = null;
   try {
     return await limiter.run(() => {
@@ -2424,6 +2426,137 @@ async function readContainedText(root, candidate, maxBytes = MAX_ARTIFACT_BYTES,
   }
 }
 
+// --- incremental live reads ----------------------------------------------
+//
+// A live sample repeats every few seconds for every running session, and a
+// transcript normally only grows. The live reader keeps one cursor per running
+// turn, and a sample then parses only the lines added since the last one. All
+// of this runs in the live reader's own thread, so neither a very long record
+// nor a large aggregation can hold the host. The settled capture does not use
+// a cursor: it always reads the whole artifact.
+const CURSOR_MAX_RECORDS = 20_000;
+const CURSOR_MAX_RETAINED_CHARS = 2 * 1024 * 1024;
+const CURSOR_MAX_STRING = 1024;
+// A file changed this recently can change again without a new timestamp.
+const CURSOR_SETTLED_MS = 2_000;
+
+// The readers use counts, identities and timestamps. Message and tool bodies
+// are dropped and other long text is cut, so a cursor does not hold a second
+// copy of the conversation. A usage object can name its token count "output",
+// so that key is dropped only when it holds text or a list.
+const CURSOR_BODY_KEYS = new Set(["content", "toolUseResult", "text", "thinking", "encrypted_content", "output", "arguments"]);
+function compactRecord(key, value) {
+  if (CURSOR_BODY_KEYS.has(key) && (typeof value === "string" || Array.isArray(value))) return undefined;
+  return typeof value === "string" && value.length > CURSOR_MAX_STRING
+    ? value.slice(0, CURSOR_MAX_STRING + 1) : value;
+}
+
+async function readCursorWindow(handle, start, length) {
+  const buffer = Buffer.alloc(length);
+  const { bytesRead } = await handle.read(buffer, 0, length, start);
+  return buffer.subarray(0, bytesRead);
+}
+
+// Whether every byte this cursor already parsed is still in the file. Reading
+// and hashing those bytes costs far less than parsing them, and it is the only
+// check that notices a rewritten record in the middle of a longer file.
+async function cursorPrefixUnchanged(handle, cursor, signal) {
+  const seen = createHash("sha256");
+  for (let position = 0; position < cursor.offset;) {
+    signal?.throwIfAborted();
+    const chunk = await readCursorWindow(handle, position, Math.min(256 * 1024, cursor.offset - position));
+    if (chunk.length === 0) return false;
+    seen.update(chunk);
+    position += chunk.length;
+  }
+  return seen.digest("hex") === cursor.hash.copy().digest("hex");
+}
+
+// Returns the records of the complete artifact, or undefined when this
+// artifact is not suitable for a cursor and the caller must read it whole.
+// Progress stays in the cursor when the deadline aborts a read, so a large
+// transcript is caught up over several samples instead of starting again.
+export async function readRecordsFromCursor(root, candidate, cursor, { sessionId = null, signal } = {}) {
+  if (cursor.unsuitable === candidate) return undefined;
+  const handle = await openContainedFile(root, candidate);
+  try {
+    const stat = await handle.stat({ bigint: true });
+    const size = Number(stat.size);
+    if (size > MAX_ARTIFACT_BYTES) return null;
+    const identity = `${candidate}\0${stat.dev}:${stat.ino}\0${sessionId ?? ""}`;
+    // A replaced, truncated or rewritten file starts again.
+    if (cursor.identity !== identity || size < cursor.offset ||
+        !await cursorPrefixUnchanged(handle, cursor, signal))
+      Object.assign(cursor, { identity, offset: 0, hash: createHash("sha256"), records: [], retained: 0 });
+    let pending = [];
+    let position = cursor.offset;
+    const accept = line => {
+      const text = line.toString("utf8").trim();
+      if (!text || (sessionId !== null && !text.includes(sessionId))) return null;
+      try {
+        const record = JSON.parse(text, compactRecord);
+        return { record, chars: JSON.stringify(record).length };
+      } catch { return null; }
+    };
+    while (position < size) {
+      signal?.throwIfAborted();
+      const chunk = await readCursorWindow(handle, position, Math.min(64 * 1024, size - position));
+      if (chunk.length === 0) break;
+      position += chunk.length;
+      pending.push(chunk);
+      // Chunks are joined once per line, so one very long line is not
+      // copied again for every chunk.
+      if (chunk.indexOf(10) < 0) continue;
+      const data = Buffer.concat(pending);
+      let from = 0;
+      for (let end = data.indexOf(10, from); end >= 0; end = data.indexOf(10, from)) {
+        const line = accept(data.subarray(from, end));
+        from = end + 1;
+        if (line !== null) {
+          cursor.records.push(line.record);
+          cursor.retained += line.chars;
+        }
+      }
+      // The records, the offset and the digest always describe the same bytes.
+      cursor.hash.update(data.subarray(0, from));
+      cursor.offset += from;
+      pending = from < data.length ? [data.subarray(from)] : [];
+      if (cursor.records.length > CURSOR_MAX_RECORDS || cursor.retained > CURSOR_MAX_RETAINED_CHARS) {
+        for (const key of Object.keys(cursor)) delete cursor[key];
+        cursor.unsuitable = candidate;
+        return undefined;
+      }
+    }
+    // The last line can be complete without its newline. It counts for this
+    // sample, and the next sample reads it again.
+    const last = pending.length ? accept(Buffer.concat(pending)) : null;
+    return last === null ? cursor.records : [...cursor.records, last.record];
+  } finally {
+    await handle.close().catch(() => {});
+  }
+}
+
+// One live sample, inside the live reader's thread.
+async function readLiveLines({ root, artifactPath, agentKind, sessionId }, cursor, signal) {
+  const handle = await openContainedFile(root, artifactPath);
+  let stat;
+  try { stat = await handle.stat({ bigint: true }); } finally { await handle.close().catch(() => {}); }
+  const observedAtMs = Date.now();
+  const version = `${artifactPath}\0${stat.dev}:${stat.ino}:${stat.size}:${stat.mtimeNs}:${stat.ctimeNs}\0${sessionId ?? ""}`;
+  if (cursor.settledVersion === version) return cursor.settledResult;
+  cursor.settledVersion = null;
+  let records = await readRecordsFromCursor(root, artifactPath, cursor, { sessionId, signal });
+  if (records === undefined) {
+    const text = await readContainedText(root, artifactPath, MAX_ARTIFACT_BYTES, signal);
+    records = text === null ? null : parseJsonLines(text, sessionId);
+  }
+  let parsed = records === null ? null : ARTIFACT_READERS[agentKind].read(records, { sessionId });
+  if (parsed) parsed = reduceRequestRates(parsed, agentKind === "qwen");
+  if (observedAtMs - Number(stat.ctimeMs) > CURSOR_SETTLED_MS)
+    Object.assign(cursor, { settledVersion: version, settledResult: parsed });
+  return parsed;
+}
+
 // Collect message files through descriptor-relative traversal. The opened
 // directory's canonical target is fixed before its entries are listed, and
 // each candidate is opened no-follow against the child root. A directory
@@ -2605,7 +2738,8 @@ async function containedPath(root, candidate) {
 // required: the reader opens the artifact through a descriptor and refuses
 // anything whose kernel target is not exactly the expected path inside the
 // home. This module only knows how to parse it.
-export async function readAgentUsageArtifact({ agentKind, artifactPath, sessionId, root, signal, offload = false, store = null } = {}) {
+export async function readAgentUsageArtifact({ agentKind, artifactPath, sessionId, root, signal, offload = false, store = null,
+  cursor = null } = {}) {
   const reader = ARTIFACT_READERS[agentKind];
   if (!reader) return null;
   if (typeof root !== "string" || !path.isAbsolute(root) || root.length > 4096) return null;
@@ -2639,14 +2773,17 @@ export async function readAgentUsageArtifact({ agentKind, artifactPath, sessionI
       // compressed transcript of the session.
       parsed = await readDeepSeekSessionArtifact(resolvedRoot, artifactPath, signal);
     } else {
-      const text = await readContainedText(resolvedRoot, artifactPath, MAX_ARTIFACT_BYTES, signal);
-      if (text === null) return null;
       // A layout whose session lives inside its records keeps one file for
       // many sessions. Its session id names the records this child owns, and
       // the reader ignores every record of another session.
       const recordSession = ARTIFACT_LAYOUTS[agentKind]?.recordSession === true &&
         typeof sessionId === "string" && sessionId.length > 0 ? sessionId : null;
-      if (offload) parsed = await parseArtifactOffThread({ kind: "lines", agentKind, text, sessionId: recordSession }, signal);
+      const text = cursor !== null ? null
+        : await readContainedText(resolvedRoot, artifactPath, MAX_ARTIFACT_BYTES, signal);
+      if (cursor === null && text === null) return null;
+      if (cursor !== null) parsed = await liveUsageReader.read(cursor,
+        { root: resolvedRoot, artifactPath, agentKind, sessionId: recordSession }, signal);
+      else if (offload) parsed = await parseArtifactOffThread({ kind: "lines", agentKind, text, sessionId: recordSession }, signal);
       else {
         const records = parseJsonLines(text, recordSession);
         parsed = records === null ? null : reader.read(records, { sessionId: recordSession });
@@ -2884,6 +3021,17 @@ export function summarizeRequestRates(requests) {
   return Object.freeze(summary);
 }
 
+// Replace the request windows with their bounded rate summary.
+function reduceRequestRates(parsed, ownSpeed) {
+  // Qwen's parser also withdraws a stale last-request estimate when the
+  // latest response lacks complete telemetry; retain that decision.
+  const speed = ownSpeed ? parsed.speed : summarizeRequestRates(parsed.requests);
+  // Some stores name their own observer. Keep that method when the requests
+  // are reduced to a bounded summary.
+  return { ...parsed, speed: speed && parsed.speed?.method
+    ? { ...speed, method: parsed.speed.method } : speed, requests: [] };
+}
+
 // Parsing untrusted session artifacts and sorting request rates must not run
 // on the interactive host event loop. The same digest-bound module is the
 // worker entry, so no unpinned helper is introduced. The caller waits for a
@@ -2915,6 +3063,104 @@ function parseArtifactOffThread(payload, signal) {
       signal?.removeEventListener("abort", abort);
       resolve(!aborted && code === 0 ? result : null);
     });
+  });
+}
+
+// The live reader: one thread that outlives a sample, because it holds the
+// cursors. It starts on first use and stops after a quiet minute. A caller's
+// cursor is only a handle; losing the thread costs one complete read.
+const LIVE_READER_IDLE_MS = 60_000;
+const LIVE_READER_ABORT_MS = 250;
+const LIVE_READER_MAX_CURSORS = 64;
+const LIVE_READER_MAX_RETAINED_CHARS = 32 * 1024 * 1024;
+const liveUsageReader = (() => {
+  let thread = null, lastId = 0, lastCursor = 0;
+  function start() {
+    const pending = new Map();
+    const worker = new Worker(new URL(import.meta.url), { workerData: { acpUsageLive: true },
+      resourceLimits: { maxOldGenerationSizeMb: 512 }, execArgv: [] });
+    const started = { worker, pending, idle: null };
+    worker.on("message", ({ id, parsed }) => pending.get(id)?.(parsed));
+    worker.on("error", () => {});
+    worker.once("exit", () => {
+      if (thread === started) thread = null;
+      clearTimeout(started.idle);
+      for (const settle of [...pending.values()]) settle(null);
+    });
+    return started;
+  }
+  return {
+    // Resolves only when the thread no longer reads for this request, so the
+    // caller can remove the session home.
+    read(cursor, request, signal) {
+      if (signal?.aborted) return Promise.resolve(null);
+      let used;
+      try { used = thread ??= start(); } catch { return Promise.resolve(null); }
+      clearTimeout(used.idle);
+      used.worker.ref();
+      const id = ++lastId;
+      cursor.id ??= ++lastCursor;
+      return new Promise(resolve => {
+        let stuck = null, aborted = false;
+        const abort = () => {
+          aborted = true;
+          used.worker.postMessage({ type: "abort", id });
+          // One long record can keep the thread from noticing.
+          stuck = setTimeout(() => {
+            if (thread === used) thread = null;
+            void used.worker.terminate();
+          }, LIVE_READER_ABORT_MS);
+        };
+        used.pending.set(id, parsed => {
+          used.pending.delete(id);
+          clearTimeout(stuck);
+          signal?.removeEventListener("abort", abort);
+          if (used.pending.size === 0 && thread === used) {
+            used.worker.unref();
+            used.idle = setTimeout(() => {
+              thread = null;
+              void used.worker.terminate();
+            }, LIVE_READER_IDLE_MS);
+            used.idle.unref?.();
+          }
+          resolve(aborted ? null : parsed);
+        });
+        signal?.addEventListener("abort", abort, { once: true });
+        used.worker.postMessage({ type: "read", id, cursor: cursor.id, request });
+      });
+    },
+    release(cursor) {
+      if (thread !== null && cursor?.id !== undefined) thread.worker.postMessage({ type: "release", cursor: cursor.id });
+    },
+  };
+})();
+
+// The turn ended, so the thread can drop what it kept for this cursor.
+export function releaseUsageCursor(cursor) {
+  liveUsageReader.release(cursor);
+}
+
+function serveLiveUsageReads() {
+  const cursors = new Map(), active = new Map();
+  parentPort.on("message", async ({ type, id, cursor: key, request }) => {
+    if (type === "abort") { active.get(id)?.abort(); return; }
+    if (type === "release") { cursors.delete(key); return; }
+    const cursor = cursors.get(key) ?? {};
+    cursors.delete(key);
+    cursors.set(key, cursor);
+    const controller = new AbortController();
+    active.set(id, controller);
+    let parsed = null;
+    try { parsed = await readLiveLines(request, cursor, controller.signal); } catch { /* No evidence. */ }
+    active.delete(id);
+    let retained = 0;
+    for (const entry of cursors.values()) retained += entry.retained ?? 0;
+    for (const [oldest, entry] of cursors) {
+      if (oldest === key || cursors.size <= LIVE_READER_MAX_CURSORS && retained <= LIVE_READER_MAX_RETAINED_CHARS) break;
+      retained -= entry.retained ?? 0;
+      cursors.delete(oldest);
+    }
+    parentPort.postMessage({ id, parsed });
   });
 }
 
@@ -2998,17 +3244,11 @@ if (!isMainThread && workerData?.acpUsageParse === true) {
         { ...read.parsed, speed: summarizeRequestRates(read.parsed.requests), requests: [] } };
     }
     if (parsed && payload.kind !== "agy-rows") {
-      // Qwen's parser also withdraws a stale last-request estimate when the
-      // latest response lacks complete telemetry; retain that decision.
-      const speed = payload?.kind === "lines" && payload.agentKind === "qwen"
-        ? parsed.speed : summarizeRequestRates(parsed.requests);
-      // Some stores name their own observer. Keep that method when the
-      // worker reduces the requests to a bounded summary.
-      parsed = { ...parsed, speed: speed && parsed.speed?.method
-        ? { ...speed, method: parsed.speed.method } : speed, requests: [] };
+      parsed = reduceRequestRates(parsed, payload?.kind === "lines" && payload.agentKind === "qwen");
     }
   } catch {
     parsed = null;
   }
   parentPort.postMessage(parsed);
 }
+if (!isMainThread && workerData?.acpUsageLive === true) serveLiveUsageReads();

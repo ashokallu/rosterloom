@@ -3725,3 +3725,108 @@ for (const competitor of ["a queued sibling", "another unsettled durable row"]) 
       sibling === null ? ["initial"] : ["initial", "sibling"]);
   });
 }
+
+async function queuedBehindFirst(f, message, extra = {}) {
+  const first = f.send({ message: "delivery first" });
+  await waitFor(() => f.turns.length === 1, "the first prompt did not start");
+  const childId = (await f.host.list({ conversationId: f.threadId, sessionState: "all" })).json.children[0].childId;
+  const queued = await f.send({ childId, message, ...extra });
+  assert.equal(queued.ok, true, queued.error);
+  assert.equal(queued.json.queued, true);
+  assert.equal(queued.json.delivery, "queued");
+  return { childId, first, messageId: queued.json.messageId };
+}
+const recentRow = async (f, childId, messageId) =>
+  (await f.read(childId)).json.followUps?.recent?.find(row => row.messageId === messageId);
+
+test("a written queued follow-up reads as sent while its turn is still running", async (t) => {
+  const f = await fixture(t, { journal: true, localWriteFirst: true });
+  const extra = { intentId: "delivery_written" };
+  const { childId, first, messageId } = await queuedBehindFirst(f, "long queued turn", extra);
+  f.release(0);
+  await first;
+  await waitFor(() => f.turns.length === 2, "the queued prompt did not start");
+  await waitFor(async () => (await recentRow(f, childId, messageId))?.state === "sent",
+    "the written prompt never stopped reading as unsent");
+  const view = (await f.read(childId)).json.followUps;
+  assert.equal(view.queueLength, 0);
+  assert.equal(view.recent.find(row => row.messageId === messageId).delivery, "local-write-complete");
+  const replay = await f.send({ childId, message: "long queued turn", ...extra });
+  assert.equal(replay.ok, false);
+  assert.equal(replay.code, "intent-contact-uncertain", "a retry of a contacted intent is never sent or called queued");
+  assert.equal(f.promptCalls(), 2);
+  f.release(1);
+  await waitFor(async () => (await recentRow(f, childId, messageId))?.state === "delivered",
+    "the finished turn did not settle its message");
+});
+
+test("a claimed follow-up without a completed write reads as sending and never as queued or sent", async (t) => {
+  const f = await fixture(t, { journal: true });
+  const extra = { intentId: "delivery_unwritten" };
+  const { childId, first, messageId } = await queuedBehindFirst(f, "unwritten queued turn", extra);
+  f.release(0);
+  await first;
+  await waitFor(() => f.turns.length === 2, "the queued prompt did not start");
+  const row = await recentRow(f, childId, messageId);
+  assert.equal(row.state, "sending");
+  assert.equal(row.delivery, "dispatching");
+  const replay = await f.send({ childId, message: "unwritten queued turn", ...extra });
+  assert.equal(replay.code, "intent-contact-uncertain");
+  assert.equal(f.promptCalls(), 2);
+  f.release(1);
+});
+
+test("turning ACP chat off after a prompt was written never queues it for a second send", async (t) => {
+  let enabled = true;
+  const f = await fixture(t, { journal: true, localWriteFirst: true, failTexts: ["contacted then off"],
+    readAcpControlState: () => ({ enabled, generation: 1 }) });
+  const { childId, first, messageId } = await queuedBehindFirst(f, "contacted then off");
+  f.release(0);
+  await first;
+  await waitFor(() => f.turns.length === 2, "the queued prompt did not start");
+  await waitFor(async () => (await recentRow(f, childId, messageId))?.state === "sent", "the prompt was not written");
+  enabled = false;
+  f.release(1);
+  await waitFor(async () => (await recentRow(f, childId, messageId))?.state === "failed",
+    "the contacted prompt did not settle");
+  assert.equal((await recentRow(f, childId, messageId)).delivery, "uncertain");
+  enabled = true;
+  assert.equal((await f.read(childId)).json.followUps?.queueLength ?? 0, 0);
+  await new Promise(resolve => setTimeout(resolve, 100));
+  assert.equal(f.promptCalls(), 2, "the contacted prompt was sent twice");
+});
+
+test("recovery trusts a recorded prompt write over an older queued record", async (t) => {
+  const f = await fixture(t, { journal: true, localWriteFirst: true });
+  const { childId, first, messageId } = await queuedBehindFirst(f, "written before crash");
+  f.release(0);
+  await first;
+  await waitFor(() => f.turns.length === 2, "the queued prompt did not start");
+  await waitFor(async () => (await recentRow(f, childId, messageId))?.state === "sent", "the prompt was not written");
+  const copyDir = await fs.mkdtemp(path.join(os.tmpdir(), "acp-responsive-written-restart-"));
+  await copyStableState(f.rootDir, copyDir);
+  await stripJournalLocks(copyDir);
+  const files = (await fs.readdir(copyDir, { recursive: true })).filter(name => path.basename(name) === `${messageId}.json`);
+  const rewritten = [];
+  for (const name of files) {
+    const { integrity: _integrity, ...record } = JSON.parse(await fs.readFile(path.join(copyDir, name), "utf8"));
+    if (record.state !== "dispatching") continue;
+    const body = { ...record, state: "queued", delivery: "queued" };
+    await fs.writeFile(path.join(copyDir, name),
+      JSON.stringify({ ...body, integrity: journalDigest(JSON.stringify(body)) }));
+    rewritten.push(name);
+  }
+  assert.equal(rewritten.length, 1, "the durable queue record was not found");
+  const restarted = createAcpChildTaskHost({ rootDir: copyDir, storeFactory: createJournalChildTaskStore });
+  t.after(async () => { await restarted.shutdown().catch(() => {}); await fs.rm(copyDir, { recursive: true, force: true }); });
+  let view = null;
+  await waitFor(async () => {
+    view = (await restarted.read({ conversationId: f.threadId, childId })).json?.followUps;
+    return view?.recent?.some(entry => entry.messageId === messageId);
+  }, "the restarted host did not recover the queue record");
+  const row = view.recent.find(entry => entry.messageId === messageId);
+  assert.equal(row.state, "interrupted-uncertain");
+  assert.equal(row.delivery, "uncertain");
+  assert.equal(view.queueLength, 0);
+  f.release(1);
+});

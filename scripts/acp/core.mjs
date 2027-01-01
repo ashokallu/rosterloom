@@ -2377,6 +2377,14 @@ export class AcpControlCore {
     const pendingJobs = new Set([...this.#pending.values()].map(request => request.jobId));
     const retired = [...this.#jobs.values()].filter(job => job.released && job.phase === "TERMINAL"
       && job.cleanup.status === "NOT_REQUIRED" && job.outputCallbacks.size === 0 && !pendingJobs.has(job.jobId));
+    // A finished turn that its session has moved past keeps its lifecycle
+    // events and one digest per run of updates, like a turn that hit its limit.
+    if (this.#compactDiagnosticEvents) for (const job of retired) {
+      const result = compactDiagnosticEvents(job.events);
+      if (result.compacted === 0) continue;
+      job.events = result.events;
+      job.diagnosticRecordsCombined += result.compacted;
+    }
     // Cleanup-bearing jobs retain their identity and evidence for reconciliation.
     // This bounds ordinary same-session turns, not active sessions or cleanup obligations.
     for (const job of retired.slice(0, Math.max(0, retired.length - 8))) {

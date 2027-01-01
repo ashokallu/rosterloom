@@ -236,11 +236,11 @@ npm install --global pi-acp@0.0.36
 ### Qwen Code: `qwen-code`
 
 - Needs `qwen`. ACP support is part of the CLI.
-- Tested: CLI `0.35.1`.
+- Tested: CLI `0.36.0`.
 - Vendor: [Qwen Code](https://github.com/QwenLM/qwen-code).
 
 ```bash
-npm install --global @qwen-code/qwen-code@0.35.1
+npm install --global @qwen-code/qwen-code@0.36.0
 ```
 
 ### Mistral Vibe: `vibe`

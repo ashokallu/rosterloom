@@ -39,6 +39,13 @@ rebuilds reuse the packaged artifact and never invoke Cargo.
   opt-in native audio metadata/recordings when explicitly enabled, InputCapture/libei
   readiness, X11 session metadata, active desktop/window snapshots,
   diagnostics, and `draft-prompt.md`.
+- Keeps recording status and default sessions in a private per-launch directory
+  under `/tmp`, so recording works when the MCP sandbox cannot write
+  `$XDG_RUNTIME_DIR`. Set `CODEX_RECORD_REPLAY_STATUS_PATH` to an absolute
+  `status.json` path to use another directory. A later launch
+  removes a directory only when its app has exited and nothing was recorded.
+  Where `/tmp` is memory-backed, point the variable at a directory on disk that
+  the MCP sandbox can write.
 - Exposes Linux Skysight pause/resume, status, snapshots, exclusions, and a
   rolling evidence daemon through the same `event-stream` MCP server so
   Chronicle-compatible resources can feed skill drafting.
@@ -124,8 +131,9 @@ Chronicle / Skysight itself:
 The Rust helper also exposes MCP tools `skysight_start`,
 `skysight_status`, `skysight_pause`, `skysight_resume`, `skysight_stop`,
 `skysight_snapshot`, `desktop_snapshot`, `skysight_update_exclusion`, and
-`skysight_list_exclusions`. Skysight runtime state defaults to
-`$XDG_RUNTIME_DIR/skysight`; memory resources default to
+`skysight_list_exclusions`. Inside the app, Skysight runtime state uses the
+per-user directory `/tmp/codex-skysight-<uid>` that the `chronicle-skysight`
+launcher hook selects; memory resources default to
 `${CODEX_HOME:-$HOME/.codex}/memories/extensions/chronicle/resources`.
 
 All helper invocations use `execFile` with fixed command shapes. The bridge does

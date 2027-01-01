@@ -767,3 +767,188 @@ test("exact followUp field is in the update fingerprint and detail revision", ()
   const c2 = factory.sessionCardStatusLabel(emptyResultItem({ automaticResume: { status: "attempting", attempts: 1, followUp: { phase: "sent", delivery: "unconfirmed" } } }), state, "confirmed");
   assert.equal(c1, c2, "identical host followUp renders identically");
 });
+
+// --- Delivery evidence newer than an admission-time queue row ---
+const queuedRow = (extra = {}) => ({ messageId: "m1", id: "m1", state: "queued", delivery: "queued",
+  text: "please continue", queuedAt: "2026-01-01T10:00:00Z", ...extra });
+const call = (stage, at = "2026-01-01T10:00:05Z") => ({ messageId: "m1", stage, at });
+const banner = (card) => card.sendStatus.getAttribute("data-acp-send-state");
+const rowState = (card) => card.followupList.children[0]
+  ?.children.find((child) => child.getAttribute("data-acp-followup-delivery"))?.getAttribute("data-acp-followup-delivery");
+
+test("a completed local write outranks a queued or sending row, without claiming provider receipt", () =>
+  withInteractiveCard({}, () => {
+    const update = acpTaskInlineFactory().updateSendStatusOnDetail;
+    for (const row of [queuedRow(), queuedRow({ state: "sending", delivery: "uncertain", startedAt: "2026-01-01T10:00:01Z" })]) {
+      const card = interactiveCard();
+      card.lastSentMessageId = "m1";
+      update({}, card, { followUps: { recent: [row] }, activity: [call("local-write-complete")], messages: [] });
+      assert.equal(banner(card), "delivered");
+      assert.match(card.sendStatus.textContent, /provider receipt unconfirmed/);
+      assert.equal(byAttribute(card.followupList, "data-acp-followup-edit", "m1"), null, "a written message is not editable");
+    }
+    const observed = interactiveCard();
+    update({}, observed, { followUps: { recent: [queuedRow()] }, activity: [call("response-observed")], messages: [] });
+    assert.match(observed.sendStatus.textContent, /Agent response observed/);
+  }));
+
+test("failed, interrupted and re-queued rows keep their own outcome", () => withInteractiveCard({}, () => {
+  const update = acpTaskInlineFactory().updateSendStatusOnDetail;
+  for (const [row, expected] of [
+    [queuedRow({ state: "interrupted-uncertain", delivery: "uncertain" }), "uncertain"],
+    [queuedRow({ state: "failed", error: "refused", delivery: "not-dispatched" }), "failed"],
+  ]) {
+    const card = interactiveCard();
+    update({}, card, { followUps: { recent: [row] }, activity: [call("local-write-complete")], messages: [] });
+    assert.equal(banner(card), expected);
+  }
+  // The write belongs to an attempt older than this queue entry.
+  const card = interactiveCard();
+  update({}, card, { followUps: { items: [queuedRow({ queuedAt: "2026-01-01T11:00:00Z" })] },
+    activity: [call("local-write-complete")], messages: [] });
+  assert.equal(banner(card), "queued");
+}));
+
+test("a list that drained the queue after the detail read replaces the queued claim until the next read", () =>
+  withInteractiveCard({}, () => {
+    const factory = acpTaskInlineFactory();
+    const update = factory.updateSendStatusOnDetail;
+    const listed = (queueLength, recent) => ({ followUps: { schema: 1, queueLength, draining: false,
+      state: queueLength ? "queued" : "sent", recent } });
+    const detail = { followUps: { items: [queuedRow()] }, activity: [], messages: [],
+      // What the list said when this detail was requested.
+      listSummaryAtRead: JSON.stringify([1, 1, false, "queued", 0, null, false]) };
+    const card = interactiveCard();
+    card.data = { childId: "child-1", ...listed(1, 0) };
+    update({}, card, detail);
+    assert.equal(banner(card), "queued", "an unchanged list leaves the queued row alone");
+    card.data = { childId: "child-1", ...listed(0, 1) };
+    update({}, card, detail);
+    assert.equal(banner(card), "pending");
+    assert.match(card.sendStatus.textContent, /checking delivery/);
+    assert.equal(rowState(card), "left-queue");
+    // Recovery still owns the queue: an empty count is not evidence then.
+    card.data = { childId: "child-1", followUps: { ...listed(0, 1).followUps, recoveryPending: true } };
+    update({}, card, detail);
+    assert.equal(banner(card), "queued");
+  }));
+
+test("a sticky queued notice clears once the row is gone, but not from a read that predates the receipt", () =>
+  withInteractiveCard({}, () => {
+    const update = acpTaskInlineFactory().updateSendStatusOnDetail;
+    const queuedNotice = () => {
+      const card = interactiveCard();
+      card.lastSentMessageId = "m1";
+      card.lastSentAt = Date.now();
+      card.receiptSequence = 5;
+      card.sendStatus.setAttribute("data-acp-send-state", "queued");
+      return card;
+    };
+    const before = queuedNotice();
+    update({}, before, { followUps: { items: [], recent: [] }, activity: [], messages: [], readSequence: 4 });
+    assert.equal(banner(before), "queued");
+    const after = queuedNotice();
+    update({}, after, { followUps: { items: [], recent: [] }, activity: [], messages: [], readSequence: 6 });
+    assert.equal(banner(after), "pending");
+    const written = queuedNotice();
+    update({}, written, { followUps: { items: [], recent: [] }, activity: [call("local-write-complete")],
+      messages: [{ messageId: "m1", actor: "user", text: "please continue" }] });
+    assert.equal(banner(written), "delivered");
+  }));
+
+test("editing one queued message does not freeze the other queue rows", () => withInteractiveCard({
+  readQueuedFollowUpText: async () => ({ text: "first", textComplete: true, revision: "rev-1" }),
+  editQueuedFollowUp: async () => ({ ok: true }),
+}, async () => {
+  const update = acpTaskInlineFactory().updateSendStatusOnDetail;
+  const card = interactiveCard();
+  const list = card.followupList;
+  const attach = (child) => { child.remove = () => { list.children = list.children.filter((other) => other !== child); }; };
+  list.appendChild = (child) => { attach(child); list.children.push(child); return child; };
+  list.insertBefore = (child, before) => { attach(child); list.children.splice(list.children.indexOf(before), 0, child); };
+  const state = { taskId: "task-1", cards: new Map() };
+  const first = queuedRow({ messageId: "q1", id: "q1", text: "first" });
+  const second = queuedRow({ messageId: "q2", id: "q2", text: "second", queuedAt: "2026-01-01T10:01:00Z" });
+  update(state, card, { followUps: { items: [first, second] }, messages: [] });
+  const row = (id) => list.children.find((child) => child.getAttribute("data-acp-followup-item") === id);
+  const editing = row("q1");
+  byAttribute(editing, "data-acp-followup-edit", "q1").fire("click");
+  await settle(); await settle();
+  byAttribute(editing, "data-acp-followup-editor", "q1").value = "typed";
+  update(state, card, { followUps: { items: [first], recent: [{ ...second, state: "sent", delivery: "local-write-complete" }] },
+    messages: [] });
+  assert.equal(row("q1"), editing, "the edited row stays attached");
+  assert.equal(byAttribute(editing, "data-acp-followup-editor", "q1").value, "typed");
+  assert.match(row("q2").textContent, /delivered to local transport/);
+}));
+
+test("an explicit uncertain or failed delivery is not masked by an older write or a drained queue", () =>
+  withInteractiveCard({}, () => {
+    const update = acpTaskInlineFactory().updateSendStatusOnDetail;
+    const drained = { childId: "child-1", followUps: { schema: 1, queueLength: 0, draining: false, state: "sent", recent: 1 } };
+    const beforeDrain = JSON.stringify([1, 1, false, "queued", 0, null, false]);
+    const shown = (row, activity) => {
+      const card = interactiveCard();
+      card.data = drained;
+      card.lastSentMessageId = "m1";
+      update({}, card, { followUps: { recent: [row] }, activity, messages: [], listSummaryAtRead: beforeDrain });
+      return banner(card);
+    };
+    const written = [call("local-write-complete", "2026-01-01T10:00:05Z")];
+    // Doubt recorded after the write.
+    assert.equal(shown(queuedRow({ state: "sending", delivery: "uncertain",
+      startedAt: "2026-01-01T10:00:01Z", settledAt: "2026-01-01T10:00:09Z" }), written), "uncertain");
+    assert.equal(shown(queuedRow({ delivery: "local-write-unconfirmed",
+      updatedAt: "2026-01-01T10:00:09Z" }), written), "uncertain");
+    // No way to order them, so the doubt stands.
+    assert.equal(shown(queuedRow({ delivery: "uncertain" }), written), "uncertain");
+    assert.equal(shown(queuedRow({ delivery: "invoked-unconfirmed" }), []), "uncertain", "an empty queue proves nothing");
+    // Failure recorded on the row is not a drained queue or a write.
+    for (const delivery of ["failed", "not-dispatched"]) {
+      const card = interactiveCard();
+      card.data = drained;
+      update({}, card, { followUps: { recent: [queuedRow({ delivery })] }, activity: written, messages: [],
+        listSummaryAtRead: beforeDrain });
+      assert.notEqual(banner(card), "delivered");
+      assert.doesNotMatch(card.sendStatus.textContent, /checking delivery/);
+    }
+    // Later activity doubt overrides an admission-time row.
+    for (const stage of ["local-write-unconfirmed", "failed-unconfirmed"]) {
+      assert.equal(shown(queuedRow(), [...written, call(stage, "2026-01-01T10:00:08Z")]), "uncertain", stage);
+    }
+  }));
+
+test("an observed response with a later failure and a proven unsent message are not reported as uncertain", () =>
+  withInteractiveCard({}, () => {
+    const update = acpTaskInlineFactory().updateSendStatusOnDetail;
+    const at = "2026-01-01T10:00:08Z";
+    const shown = (row, activity) => {
+      const card = interactiveCard();
+      card.lastSentMessageId = "m1";
+      card.draft = { value: "typed since" };
+      card.pendingUncertainDraft = { messageId: "m1", sentRaw: "please continue", retainedValue: "" };
+      update({}, card, { followUps: { recent: [row] }, activity, messages: [] });
+      return card;
+    };
+    for (const state of ["queued", "sending"]) {
+      const answered = shown(queuedRow({ state }), [call("local-write-complete", "2026-01-01T10:00:05Z"),
+        call("failed-after-response", at)]);
+      assert.equal(banner(answered), "failed");
+      for (const text of [answered.sendStatus.textContent, answered.followupList.textContent]) {
+        assert.match(text, /agent response observed; a later operation failed/i);
+        assert.doesNotMatch(text, /uncertain|rejected/i);
+      }
+      assert.equal(answered.pendingUncertainDraft, null, "the response proves the delivery");
+      const unsent = shown(queuedRow({ state }), [{ ...call("failed-unconfirmed", at), prelaunchInterrupted: true }]);
+      assert.equal(banner(unsent), "failed");
+      for (const text of [unsent.sendStatus.textContent, unsent.followupList.textContent])
+        assert.match(text, /interrupted before dispatch/i);
+      assert.equal(rowState(unsent), "interrupted-not-dispatched");
+      assert.equal(unsent.pendingUncertainDraft, null, "the message was never sent");
+    }
+    // The host's own settled row carries both facts too.
+    const settled = shown(queuedRow({ state: "failed", delivery: "response-observed", settledAt: at }), []);
+    assert.match(settled.sendStatus.textContent, /agent response observed; a later operation failed/i);
+    // Without the proof the same stage stays uncertain.
+    assert.equal(banner(shown(queuedRow(), [call("failed-unconfirmed", at)])), "uncertain");
+  }));

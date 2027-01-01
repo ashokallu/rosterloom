@@ -432,8 +432,10 @@ function acpTaskUiFactory() {
     new MutationObserver(function (records) {
       records.forEach(function (record) {
         var node = record.target.nodeType === 1 ? record.target : record.target.parentElement;
+        // Text being typed is never a receipt, so composer edits cost nothing here.
         if (node && typeof node.closest === "function" &&
-            node.closest("[data-acp-task-id],[data-acp-turn-picker],[data-acp-workbench-scroll]")) return;
+            node.closest("[data-acp-task-id],[data-acp-turn-picker],[data-acp-workbench-scroll]," +
+              "textarea,[contenteditable]:not([contenteditable=false])")) return;
         if (record.type === "childList") {
           record.addedNodes.forEach(function (added) {
             if (added.nodeType === 1) {
@@ -1751,6 +1753,48 @@ function acpTaskUiFactory() {
       setText(outcome, message);
     }
 
+    // A "queued" notice is a receipt from admission time. Later stored call
+    // activity for the same message replaces it; any other notice shown since
+    // then is left alone.
+    var queuedSend = null;
+    function settleQueuedOutcome(detail, followUps) {
+      if (!queuedSend || queuedSend.childId !== detail.childId || outcome.textContent !== queuedSend.text) return;
+      var latest = (detail.activity || []).filter(function (entry) {
+        return entry.messageId === queuedSend.messageId;
+      }).pop();
+      var stage = latest && latest.stage;
+      // A prompt that never reached the transport can end without a call
+      // stage. Its queue row then holds the only recorded outcome.
+      var row = (followUps && Array.isArray(followUps.recent) ? followUps.recent : []).find(function (entry) {
+        return entry && entry.messageId === queuedSend.messageId;
+      });
+      if (row && !/^(local-write-|failed-|complete$|response-observed$)/.test(stage || "")) {
+        var rowState = row.state, delivery = row.delivery;
+        latest = {};
+        if (rowState === "interrupted-not-dispatched" || rowState === "failed" && delivery === "not-dispatched") {
+          stage = "failed-unconfirmed";
+          latest = { prelaunchInterrupted: true };
+        } else if (rowState === "interrupted-uncertain" || rowState === "failed")
+          stage = delivery === "response-observed" ? "failed-after-response" : "failed-unconfirmed";
+        else if (rowState === "delivered" || rowState === "sent" && delivery === "local-write-complete")
+          stage = delivery === "response-observed" || delivery === "complete" ? "complete" : "local-write-complete";
+      }
+      if (stage === "local-write-complete")
+        showSendOutcome("Follow-up delivered to local transport for child task: " + detail.childId +
+          "; provider receipt unconfirmed", false);
+      else if (stage === "response-observed" || stage === "complete")
+        showSendOutcome("Agent response observed for the follow-up to child task: " + detail.childId, false);
+      else if (stage === "failed-after-response")
+        showSendOutcome("Agent response observed for the follow-up to child task: " + detail.childId +
+          "; a later operation failed. Read the response before retrying", true);
+      else if (stage === "failed-unconfirmed" && latest.prelaunchInterrupted === true)
+        showSendOutcome("Follow-up was interrupted before dispatch and not sent to child task: " + detail.childId, true);
+      else if (stage === "local-write-unconfirmed" || stage === "failed-unconfirmed")
+        showSendOutcome("Follow-up delivery uncertain for child task: " + detail.childId + "; check activity before retrying", true);
+      else return;
+      queuedSend = null;
+    }
+
     var history = makeEl("details", null, null);
     var historyHeading = makeEl("summary", null, "Council · This turn");
     history.appendChild(historyHeading);
@@ -2809,6 +2853,7 @@ function acpTaskUiFactory() {
         childId = detail.childId;
         slashMenu?.sync?.();
         settleUncertainDraftFromDetail(detail);
+        settleQueuedOutcome(detail, result.followUps);
         prefillIdentity(detail);
         if (!preserveOutcome) {
           showSendOutcome("Loaded child conversation: " + detail.childId +
@@ -3291,6 +3336,8 @@ function acpTaskUiFactory() {
                   : "Follow-up accepted locally for child task: " + childId +
                     "; provider delivery unconfirmed";
           showSendOutcome(followUpReceipt + grantedNote, false);
+          queuedSend = receiptQueued && lastWasContinuation && typeof result.messageId === "string"
+            ? { childId: childId, messageId: result.messageId, text: followUpReceipt + grantedNote } : null;
           if (lastSentRaw && msg.value === lastSentRaw) {
             msg.value = "";
           } else if (lastSentRaw && msg.value.startsWith(lastSentRaw)) {

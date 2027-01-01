@@ -68,8 +68,16 @@ impl RecordingRuntimeStatus {
     }
 }
 
+/// The configured status file. A path that is not an absolute file path is
+/// ignored, so status and default sessions always agree on their location.
+pub(crate) fn status_path_override() -> Option<PathBuf> {
+    env::var_os("CODEX_RECORD_REPLAY_STATUS_PATH")
+        .map(PathBuf::from)
+        .filter(|path| path.is_absolute() && path.file_name().is_some())
+}
+
 pub fn status_path() -> PathBuf {
-    if let Some(path) = env::var_os("CODEX_RECORD_REPLAY_STATUS_PATH").map(PathBuf::from) {
+    if let Some(path) = status_path_override() {
         return path;
     }
     runtime_root()

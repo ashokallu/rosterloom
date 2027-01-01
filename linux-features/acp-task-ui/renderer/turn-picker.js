@@ -17164,12 +17164,20 @@ function acpTurnPickerFactory() {
         (state.projectRoot !== null || !!state.savedProjectScope || props.projectScope === "project" || props.projectScope === "pending");
       var adopted = !state.projectContextPending && acpIsEnabled(key) && adoptNewChatDraft(key, state, confirmedProjectless);
       var initialized = state.pendingDetach > 0 && drawn === key;
+      // React replaces this callback on every composer render. Re-attaching the
+      // same drawn node with the same project is not a selection change.
+      var entrySignature = JSON.stringify([key, projectRoot, props.projectScope || null, props.isNewTask === true]);
+      var unchangedAttach = initialized && !adopted && !projectChanged && state.entrySignature === entrySignature;
+      state.entrySignature = entrySignature;
       mounted = node;
       state.nodes.add(node);
       if (taskId) state.composerNodes.add(node);
       else homeNodes.add(node);
-      if (projectRoot !== null) checkProjectBranch(key, false);
-      if (projectRoot !== null && (acpIsEnabled(key) || rebindEligible(state))) checkProjectCouncilPresence(key, false);
+      // Unchanged redraws follow typing; re-ask the host at most every two seconds.
+      var recheckProject = !unchangedAttach || Date.now() - (state.projectCheckedAt || 0) >= 2000;
+      if (recheckProject) state.projectCheckedAt = Date.now();
+      if (recheckProject && projectRoot !== null) checkProjectBranch(key, false);
+      if (recheckProject && projectRoot !== null && (acpIsEnabled(key) || rebindEligible(state))) checkProjectCouncilPresence(key, false);
       if (!initialized) {
         // A node that was already drawing this picker under another key has the
         // catalog; re-fetching it only makes the accordion flicker.
@@ -17178,7 +17186,7 @@ function acpTurnPickerFactory() {
       }
       if (acpIsEnabled(key) && state.pendingCustomRoleSettings && !state.turnPolicy && state.projectRoot && !state.projectContextPending)
         loadCustomRoleSettings(key);
-      signal();
+      if (!unchangedAttach) signal();
     }, children: null });
   }
   // Carry the model and effort into another chat, but leave its access, write

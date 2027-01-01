@@ -95,6 +95,41 @@ test("chronicle-skysight is an independent disabled-by-default feature", () => {
   assert.equal(fs.existsSync(path.join(featureDir, "README.md")), true);
 });
 
+test("chronicle-skysight launcher hook shares one private runtime directory across launches", () => {
+  const manifest = JSON.parse(fs.readFileSync(path.join(featureDir, "feature.json"), "utf8"));
+  const { source, mode } = manifest.runtimeHooks.launcher;
+  assert.equal(mode, "0755");
+  const workspace = fs.mkdtempSync(path.join(os.tmpdir(), "codex-skysight-hook-"));
+  try {
+    // The directory name depends only on the user id, so a fake id keeps the
+    // test away from the real runtime directory.
+    const user = `test-${path.basename(workspace)}`;
+    const runtimeDir = `/tmp/codex-skysight-${user}`;
+    fs.writeFileSync(path.join(workspace, "id"), `#!/bin/sh\necho ${user}\n`, { mode: 0o755 });
+    const env = { ...process.env, PATH: `${workspace}:${process.env.PATH}` };
+    delete env.CODEX_SKYSIGHT_RUNTIME_DIR;
+    const run = (extra = {}) => execFileSync("bash", [path.join(featureDir, source)],
+      { env: { ...env, ...extra }, encoding: "utf8" });
+    try {
+      assert.equal(run({ CODEX_SKYSIGHT_RUNTIME_DIR: "/custom/skysight" }), "");
+      assert.equal(fs.existsSync(runtimeDir), false);
+      const expected = `env CODEX_SKYSIGHT_RUNTIME_DIR=${runtimeDir}\n`;
+      assert.equal(run(), expected);
+      assert.equal(fs.statSync(runtimeDir).mode & 0o777, 0o700);
+      assert.equal(run(), expected, "a later launch finds the same daemon state");
+      fs.chmodSync(runtimeDir, 0o755);
+      assert.equal(run(), "", "a directory others can read is refused");
+      fs.rmdirSync(runtimeDir);
+      fs.symlinkSync(workspace, runtimeDir);
+      assert.equal(run(), "", "a symlink is refused");
+    } finally {
+      fs.rmSync(runtimeDir, { recursive: true, force: true });
+    }
+  } finally {
+    fs.rmSync(workspace, { recursive: true, force: true });
+  }
+});
+
 test("chronicle-skysight owns standalone plugin and backend stage files", () => {
   for (const relative of [
     "stage.sh",
@@ -149,6 +184,7 @@ test("chronicle-skysight stages restricted MCP plugin and shared backend", () =>
       command: "./bin/codex-record-replay-linux",
       args: ["skysight", "mcp"],
       cwd: ".",
+      env_vars: ["CODEX_SKYSIGHT_RUNTIME_DIR"],
     });
     assert.ok(gnomeExtensionRecorderNames().includes(path.basename(mcp.mcpServers["chronicle-skysight"].command)));
     assert.equal(

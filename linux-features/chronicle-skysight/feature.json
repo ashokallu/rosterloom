@@ -21,5 +21,12 @@
     "patchDescriptors": "./patch.js",
     "stageHook": "./stage.sh",
     "cleanupHook": "./cleanup.sh"
+  },
+  "runtimeHooks": {
+    "launcher": {
+      "source": "launcher-hook.sh",
+      "name": "chronicle-skysight.sh",
+      "mode": "0755"
+    }
   }
 }

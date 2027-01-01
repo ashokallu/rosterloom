@@ -28,8 +28,20 @@ function splitUnicode(text, pendingHighSurrogate) {
   }
   return { complete: combined.slice(0, end), pending: carriesHigh ? combined.slice(-1) : '' };
 }
+// Every streaming session writes to one journal behind one lock. Few streams
+// keep the short interval. As more turns stream at once each one batches for
+// longer, so their combined write rate stays below what the lock can serve.
+// Only an uninterrupted stream uses the longer interval: once text pauses, the
+// batch is written after the short one. A turn settles only after its output is
+// durable, so its end must not wait for the longer interval.
+export const OUTPUT_FLUSH_MIN_MS = 250;
+export const OUTPUT_FLUSH_MAX_MS = 2_000;
+const OUTPUT_FLUSH_PER_STREAM_MS = 50;
+export function outputFlushIntervalMs(streams) {
+  return Math.min(OUTPUT_FLUSH_MAX_MS, Math.max(OUTPUT_FLUSH_MIN_MS, streams * OUTPUT_FLUSH_PER_STREAM_MS));
+}
 export function createOutputSink({ childId, promptMessageId, jobId, persist, onDurableProgress,
-  maxPendingBytes = 8 * 1024 * 1024, flushIntervalMs = 250 } = {}) {
+  maxPendingBytes = 8 * 1024 * 1024, flushIntervalMs = OUTPUT_FLUSH_MIN_MS } = {}) {
   if (![childId,promptMessageId,jobId].every((value) => typeof value === 'string' && value.length > 0) || typeof persist !== 'function') throw new TypeError('Exact output sink identity and persistence callback required');
   let ordinal = 0, flushedThrough = 0, receivedBytes = 0, completeUnits = 0, pendingBytes = 0, queuedBytes = 0;
   let timer = null, tail = Promise.resolve(), error = null, state = 'open';
@@ -77,8 +89,17 @@ export function createOutputSink({ childId, promptMessageId, jobId, persist, onD
     }
     return batch;
   };
+  let flushDeadline = null;
+  function scheduleFlush() {
+    const now = performance.now();
+    flushDeadline ??= now + (typeof flushIntervalMs === 'function' ? flushIntervalMs() : flushIntervalMs);
+    const remaining = Math.max(0, flushDeadline - now);
+    if (timer && remaining <= OUTPUT_FLUSH_MIN_MS) return;
+    clearTimeout(timer);
+    timer = setTimeout(() => flushBatch(), Math.min(remaining, OUTPUT_FLUSH_MIN_MS));
+  }
   function flushBatch(force = false) {
-    clearTimeout(timer); timer = null;
+    clearTimeout(timer); timer = null; flushDeadline = null;
     if (!queued.length) return tail;
     // A timer or the soft size target can request the next write without
     // sealing its batch behind a slow predecessor. A hard size boundary or
@@ -194,7 +215,7 @@ export function createOutputSink({ childId, promptMessageId, jobId, persist, onD
     }
     if (!flushRequested) {
       if (queuedBytes >= FLUSH_TARGET_BYTES) flushBatch();
-      else if (!timer) timer = setTimeout(() => flushBatch(), flushIntervalMs);
+      else scheduleFlush();
     }
     return Promise.all(promises);
   }

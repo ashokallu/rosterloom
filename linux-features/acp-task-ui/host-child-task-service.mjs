@@ -64,10 +64,10 @@ import { identifyCheckout } from "./host-task-context-resolver.mjs";
 import { explainCouncilSeats } from "./host-council-demand.mjs";
 import { checkRoleAssignment, councilRoleIntent, evaluateOwnerRoleIntent, councilMemberSelected } from "./host-council-continuity.mjs";
 import { CLAUDE_USAGE_METHOD, MCODE_USAGE_METHOD, PI_SPEED_METHOD, AGY_SPEED_METHOD, MIMO_SPEED_METHOD, CODEX_SPEED_METHOD, DEEPSEEK_SESSION_SPEED_METHOD, usageTokensFromObservation, readAgentUsageArtifact, readAgentLiveUsageArtifact, resolveAgentUsageArtifact,
-  createUsageCaptureLimiter, mergeUsageTokens, validateUsageTokens, runBoundedUsageCapture } from "./host-usage-tokens.mjs";
+  createUsageCaptureLimiter, mergeUsageTokens, validateUsageTokens, releaseUsageCursor, runBoundedUsageCapture } from "./host-usage-tokens.mjs";
 
 import { findNativeSessionsForAdapter, nativeSessionHomeInUse, recordedSessionHome } from "./host-native-sessions.mjs";
-import { createOutputSink } from "./host-output-sink.mjs";
+import { createOutputSink, outputFlushIntervalMs } from "./host-output-sink.mjs";
 import { acpRemoteErrorLabel, claudeUsageLimitNoticeFromError, isCleanlyClosedTransportFailure, isSettledClosedEmptyReply, isSettledRetainedProviderFailure, isSettledTransportLoss, supportsSameSessionReconnect } from "./host-recovery-policy.mjs";
 import { inspectAgentOutputParent, openAgentOutputFolder, withAgentOutputFolder } from "./host-output-folder.mjs";
 import { sessionHomeIdentity, withResumeHomeGuard } from "./host-session-home.mjs";
@@ -1013,7 +1013,7 @@ function trimmed(value) {
 // The in-progress tier reads the route's live companion as well as its
 // settled artifact. The companion is a separate file, so it is read only for
 // that tier and can never change what a settled capture reads.
-async function readChildUsageArtifact(locator, signal, resolvedCache = null, { live = false } = {}) {
+async function readChildUsageArtifact(locator, signal, resolvedCache = null, { live = false, cursor = null } = {}) {
   if (!locator || typeof locator !== "object") return null;
   const agentKind = trimmed(locator.agentKind);
   const root = typeof locator.root === "string" ? locator.root : null;
@@ -1034,7 +1034,7 @@ async function readChildUsageArtifact(locator, signal, resolvedCache = null, { l
     }
   }
   const usage = artifactPath
-    ? await readAgentUsageArtifact({ agentKind, artifactPath, sessionId, root, signal, offload: true, store })
+    ? await readAgentUsageArtifact({ agentKind, artifactPath, sessionId, root, signal, offload: true, store, cursor })
     : null;
   if (!usage && artifactPath && resolvedCache) {
     try { await lstat(artifactPath); }
@@ -4030,7 +4030,8 @@ export function createAcpChildTaskHost(options = {}) {
       new Error("prompt output lease lacks durable acknowledgement"), { code: "OUTPUT_DURABILITY_UNCONFIRMED" });
     if (outputSinks.has(childId)) throw new Error("An output sink already owns this child prompt");
     outputSinks.set(childId, createOutputSink({ childId, promptMessageId, jobId,
-      persist: (event) => store.appendEvidence(event), onDurableProgress: () => notifyObservation(childId) }));
+      persist: (event) => store.appendEvidence(event), onDurableProgress: () => notifyObservation(childId),
+      flushIntervalMs: () => outputFlushIntervalMs(outputSinks.size) }));
   }
   async function flushOutput(childId) {
     const sink = outputSinks.get(childId);
@@ -4472,6 +4473,11 @@ export function createAcpChildTaskHost(options = {}) {
     let delivery = record.delivery;
     let reason = record.reason ?? null;
     let cohortId = typeof record.custodyCohortId === "string" ? record.custodyCohortId : null;
+    // Exact journal evidence of the prompt's transport write outranks an older
+    // queue record. Without this, a restart could call a sent prompt unsent,
+    // or send it again.
+    if ((state === "queued" || state === "held") && ["local-write-complete", "local-write-unconfirmed",
+      "response-observed", "complete", "failed-after-response"].includes(stage)) state = "dispatching";
     const wasQueued = state === "queued";
     // A held custody row survives a restart as held — it was never dispatched,
     // and its generation binding is required for the verified re-arm. Only
@@ -5033,7 +5039,8 @@ export function createAcpChildTaskHost(options = {}) {
       sessionId: item.sessionId ?? null,
       state: item.state,
       delivery: item.delivery ?? (item.state === "delivered" ? "delivered" :
-        item.state === "sent" ? "sent" : item.state === "failed" ? "failed" : "queued"),
+        item.state === "sent" ? "sent" : item.state === "failed" ? "failed" :
+        item.state === "sending" ? "dispatching" : "queued"),
       position: item.position ?? null,
       actor: item.actor,
       agentKind: item.agentKind,
@@ -5144,6 +5151,23 @@ export function createAcpChildTaskHost(options = {}) {
     Object.assign(item, patch);
     const row = rememberFollowUp(item);
     return row;
+  }
+  // A prompt can have been contacted once its request reached the transport.
+  // Such a message never returns to the queue, because that would send it twice.
+  function promptContactPossible(request) {
+    const gate = request.promptDispatchGate;
+    return request.followUpTransportObserved === true || gate?.transportAttempted === true ||
+      gate?.released === true || gate?.partialContact === true;
+  }
+  // The transport outcome supersedes the dispatch status while the turn still
+  // runs, so a long turn does not leave its message looking unsent. It never
+  // rewrites a settled row, and it claims only the local write.
+  function noteFollowUpLocalWrite(childId, messageId, completed) {
+    const row = (followUpRecent.get(childId) ?? []).find(entry => entry.messageId === messageId);
+    if (row === undefined || !["sending", "sent"].includes(row.state)) return;
+    if (["delivered", "response-observed", "complete", "local-write-complete"].includes(row.delivery)) return;
+    Object.assign(row, completed ? { state: "sent", delivery: "local-write-complete" } : { delivery: "uncertain" });
+    notifyObservation(childId);
   }
   async function appendFollowUpPrompt(childId, messageId, request) {
     const purpose = (request.label ?? request.message.split(/\r?\n/).find(line => line.trim()) ?? "Follow-up")
@@ -5773,9 +5797,9 @@ export function createAcpChildTaskHost(options = {}) {
       ...(item.request?.reservedMessageId ? {} : {}),
       capability: "queue",
     };
-    const stillQueued = ["queued", "sending"].includes(item.state);
+    const stillQueued = item.state === "queued";
     const interrupted = typeof item.state === "string" && item.state.startsWith("interrupted-");
-    const delivery = item.delivery ?? ack.delivery;
+    const delivery = item.delivery ?? (item.state === "sending" ? "dispatching" : ack.delivery);
     const localWriteConfirmed = delivery === "local-write-complete" ||
       delivery === "response-observed" || delivery === "complete";
     const uncertain = delivery === "invoked-unconfirmed" || delivery === "local-write-unconfirmed" ||
@@ -5784,7 +5808,8 @@ export function createAcpChildTaskHost(options = {}) {
       ...ack,
       queued: stillQueued,
       ...(interrupted ? { interrupted: true } : {}),
-      ...(item.state && !["queued", "sending"].includes(item.state) ? { state: item.state } : {}),
+      ...(item.state && !stillQueued ? { state: item.state } : {}),
+      ...(!stillQueued && ack.completion === "queued" ? { completion: "accepted" } : {}),
       delivery,
       localWriteConfirmed,
       uncertain,
@@ -5852,7 +5877,7 @@ export function createAcpChildTaskHost(options = {}) {
       ordinal: request.followUpOrdinal ?? ++followUpOrdinal,
       messageId, childId: child.childId, parentTaskId: request.parentTaskId,
       actor: request.actor, request,
-      state: "sending", delivery: "queued",
+      state: "sending", delivery: "dispatching",
       queuedAt: new Date().toISOString(), startedAt: new Date().toISOString(),
       sessionId: live.sessionId,
       agentKind: adapter.kind,
@@ -6922,6 +6947,7 @@ export function createAcpChildTaskHost(options = {}) {
           if (!readAcpControlState(queue[0].request.parentTaskId).enabled) return { claimed: null, superseded };
           const claimed = queue.shift();
           claimed.state = "sending";
+          claimed.delivery = "dispatching";
           claimed.startedAt = new Date().toISOString();
           claimed.position = null;
           updateFollowUp(claimed);
@@ -6941,6 +6967,7 @@ export function createAcpChildTaskHost(options = {}) {
             const back = [...unread];
             if (claim.claimed !== null) {
               claim.claimed.state = "queued";
+              claim.claimed.delivery = "queued";
               claim.claimed.startedAt = null;
               back.push(claim.claimed);
             }
@@ -7086,7 +7113,7 @@ export function createAcpChildTaskHost(options = {}) {
             break;
           }
         }
-        item.delivery = "queued";
+        item.delivery = "dispatching";
         item.request.fromFollowUpQueue = true;
         // The dispatch marker is durable before the adapter is invoked. A
         // restart from here is ambiguous, never "definitely not dispatched".
@@ -7234,12 +7261,19 @@ export function createAcpChildTaskHost(options = {}) {
           item.resolveCompletion?.(result);
           if (result.code === WORKSPACE_SESSION_BUSY) scheduleWorkspaceHoldRecheck(childId);
           break;
-        } else if (result?.code === "acp_chat_off" ||
-            !readAcpControlState(item.request.parentTaskId).enabled) {
+        } else if (!promptContactPossible(item.request) && (result?.code === "acp_chat_off" ||
+            !readAcpControlState(item.request.parentTaskId).enabled)) {
           // A toggle that landed after claiming must hold the item queued
-          // (never fail it or the rest of the queue, never contact).
+          // (never fail it or the rest of the queue, never contact). A prompt
+          // that may have been contacted settles below instead: queueing it
+          // again would send it twice.
           item.state = "queued"; item.startedAt = null; item.delivery = "queued";
           if (item.position == null) item.position = 0;
+          // Nothing was sent, so the durable dispatch marker goes back too. If
+          // this write fails, the marker stays uncertain and a restart does not
+          // replay it.
+          await persistFollowUpRecord(item, { state: "queued", delivery: "queued", reason: null, startedAt: null })
+            .catch(() => {});
           updateFollowUp(item);
           await withFollowUpQueueLock(childId, async () => {
             const queue = followUpQueues.get(childId) ?? [];
@@ -7976,6 +8010,7 @@ export function createAcpChildTaskHost(options = {}) {
           changed = true;
         } else if (stage === "local-write-complete" || stage === "local-write-unconfirmed") {
           const delivery = stage === "local-write-complete" ? "local-write-complete" : "uncertain";
+          if (row.state === "sent" && row.delivery === delivery) continue;
           Object.assign(row, { state: "sent", delivery });
           changed = true;
           await settlePersistedFollowUp(childId, row.messageId, "sent", delivery, null).catch(() => false);
@@ -9311,6 +9346,35 @@ export function createAcpChildTaskHost(options = {}) {
     return draining ? fail("the ACP host is draining for Desktop shutdown; no new provider call was made") : null;
   }
 
+  // Progress is a display hint, and every durable write of it takes the root
+  // lock that all chats share. The first update of a turn is written promptly,
+  // because it replaces the durable idle state. Later updates reach the panel
+  // from memory and are written at this slower heartbeat. flushProgress
+  // writes the latest one where a turn stops without its own final progress.
+  const progressPersistMs = Number.isSafeInteger(options.progressPersistMs) && options.progressPersistMs >= 500
+    ? options.progressPersistMs : 15_000;
+  const PROGRESS_COALESCE_MS = 500;
+  const MAX_PENDING_REFUSALS = 32;
+  function scheduleProgressWrite(childId, state) {
+    if (state.timer !== null || state.inFlight !== null || state.latest === null && !state.refused.length) return;
+    const delay = state.persistedAt === null || state.refused.length ? PROGRESS_COALESCE_MS
+      : Math.max(PROGRESS_COALESCE_MS, state.persistedAt + progressPersistMs - performance.now());
+    state.timer = setTimeout(() => {
+      state.timer = null;
+      void writeProgress(childId);
+    }, delay);
+    state.timer.unref?.();
+  }
+  // Observers still learn about an update that stays in memory for now.
+  function scheduleProgressNotice(childId, state) {
+    if (state.notice !== null) return;
+    state.notice = setTimeout(() => {
+      state.notice = null;
+      notifyObservation(childId);
+    }, PROGRESS_COALESCE_MS);
+    state.notice.unref?.();
+  }
+
   function queueProgress(childId, progress) {
     if (reconciliationRequired.has(childId)) return;
     // Native tools can supply long display titles. A progress label should
@@ -9329,39 +9393,42 @@ export function createAcpChildTaskHost(options = {}) {
       noteAutomaticEmptyFollowUp(childId, activePromptMessages.get(childId), { working: true });
     let state = progressWrites.get(childId);
     if (!state) {
-      state = { latest: null, inFlight: null, timer: null, error: null };
+      state = { latest: null, inFlight: null, timer: null, error: null,
+        notice: null, persistedAt: null, refused: [], title: null };
       progressWrites.set(childId, state);
     }
-    state.latest = { kind, title: title || "Agent tool call", status, observedAt,
+    const observed = { kind, title: title || "Agent tool call", status, observedAt,
       toolClass: tool.toolClass, toolClassOrigin: tool.toolClassOrigin, promptMessageId: tool.promptMessageId };
     // Preserve each observed event in the bounded in-memory ring even when
     // the durable UI progress writes below coalesce into one update.
-    rememberProgress(childId, state.latest);
-    if (state.timer === null && state.inFlight === null) {
-      state.timer = setTimeout(() => {
-        state.timer = null;
-        void writeProgress(childId);
-      }, 500);
-    }
+    rememberProgress(childId, observed);
+    state.title = observed.title;
+    if (state.persistedAt !== null) scheduleProgressNotice(childId, state);
+    // A refused extension request is evidence rather than a display hint. It is
+    // written promptly as its own record, and a later update cannot replace it.
+    if (kind === "extension-rejected") {
+      if (state.refused.length < MAX_PENDING_REFUSALS) state.refused.push(observed);
+      state.latest = null;
+      if (state.timer !== null) clearTimeout(state.timer);
+      state.timer = null;
+    } else state.latest = observed;
+    scheduleProgressWrite(childId, state);
   }
 
   async function writeProgress(childId) {
     const state = progressWrites.get(childId);
-    if (!state || state.inFlight !== null || state.latest === null) return;
-    const progress = state.latest;
-    state.latest = null;
+    if (!state || state.inFlight !== null || state.latest === null && !state.refused.length) return;
+    const progress = state.refused.shift() ?? state.latest;
+    if (progress === state.latest) state.latest = null;
     state.inFlight = passiveStore.setProgress({ childId, progress }).then(() => {
+      // A failed write leaves the next one due promptly.
+      state.persistedAt = performance.now();
       notifyObservation(childId);
     }).catch((error) => {
       state.error = error;
     }).finally(() => {
       state.inFlight = null;
-      if (state.latest !== null && state.timer === null) {
-        state.timer = setTimeout(() => {
-          state.timer = null;
-          void writeProgress(childId);
-        }, 500);
-      }
+      scheduleProgressWrite(childId, state);
     });
     await state.inFlight;
   }
@@ -9369,9 +9436,11 @@ export function createAcpChildTaskHost(options = {}) {
   async function flushProgress(childId) {
     const state = progressWrites.get(childId);
     if (!state) return;
+    if (state.notice !== null) clearTimeout(state.notice);
+    state.notice = null;
     if (state.timer !== null) clearTimeout(state.timer);
     state.timer = null;
-    while (state.inFlight !== null || state.latest !== null) {
+    while (state.inFlight !== null || state.latest !== null || state.refused.length) {
       if (state.inFlight !== null) await state.inFlight;
       else await writeProgress(childId);
       if (state.timer !== null) clearTimeout(state.timer);
@@ -9381,7 +9450,11 @@ export function createAcpChildTaskHost(options = {}) {
     if (state.error !== null) throw state.error;
   }
 
+  // Settlement writes its own final progress. A newer tool title that only
+  // waits for the heartbeat would be replaced at once, so it is not written.
   async function flushOptionalProgress(childId) {
+    const state = progressWrites.get(childId);
+    if (state && state.persistedAt !== null) state.latest = null;
     try { await flushProgress(childId); }
     catch { /* A display update must not discard the agent's result or usage. */ }
   }
@@ -9403,6 +9476,8 @@ export function createAcpChildTaskHost(options = {}) {
     ? options.liveUsageIntervalMs : 4000;
   const liveUsageLocators = new Map();
   const liveUsageSamplers = new Map();
+  const LIVE_USAGE_MAX_INTERVAL_MS = 30_000;
+  const LIVE_USAGE_IDLE_SHARE = 20;
   const liveUsageEpochs = new Map();
   const liveUsageValues = new Map();
 
@@ -9417,13 +9492,15 @@ export function createAcpChildTaskHost(options = {}) {
     // A route can measure request speed even when it has no readable token
     // artifact. Routes with neither source need no sampler.
     if ((!locator && typeof adapter?.liveUsage !== "function") || liveUsageSamplers.has(childId)) return;
-    const sampler = { timer: null, stopped: false,
+    const sampler = { timer: null, stopped: false, cursor: {}, workMs: 0,
       resolvedCache: typeof locator?.sessionId === "string" && locator.sessionId.length > 0 ? {} : null };
     liveUsageSamplers.set(childId, sampler);
     const epoch = liveUsageEpochs.get(childId) ?? 0;
     const schedule = () => {
       if (sampler.stopped) return;
-      sampler.timer = setTimeout(() => { sampler.timer = null; void sample(); }, liveUsageIntervalMs);
+      sampler.timer = setTimeout(() => { sampler.timer = null; void sample(); },
+        // One slow artifact must not hold the shared slot for most of the time.
+        Math.max(liveUsageIntervalMs, Math.min(LIVE_USAGE_MAX_INTERVAL_MS, sampler.workMs * LIVE_USAGE_IDLE_SHARE)));
       sampler.timer.unref?.();
     };
     const sample = async () => {
@@ -9431,7 +9508,7 @@ export function createAcpChildTaskHost(options = {}) {
       try {
         // An unavailable or temporarily busy artifact reader must not hide a
         // speed already measured independently by the route's broker.
-        const captured = locator ? await readChildUsageArtifactLive(locator, sampler.resolvedCache).catch(() => null) : null;
+        const captured = locator ? await readChildUsageArtifactLive(locator, sampler).catch(() => null) : null;
         // The turn may have settled while the read was in flight. A sample
         // taken for a settled turn is dropped instead of written over it.
         if (sampler.stopped || (liveUsageEpochs.get(childId) ?? 0) !== epoch) return;
@@ -9498,6 +9575,7 @@ export function createAcpChildTaskHost(options = {}) {
     if (sampler) {
       sampler.stopped = true;
       if (sampler.timer !== null) clearTimeout(sampler.timer);
+      releaseUsageCursor(sampler.cursor);
       liveUsageSamplers.delete(childId);
     }
     // The locator stays. It names the child's own session home, so it
@@ -14520,15 +14598,24 @@ export function createAcpChildTaskHost(options = {}) {
   // The settled capture at the end of a turn must never wait behind a live
   // sample: a capture that cannot take a slot yields no evidence at all, so
   // sharing the slot would let an in-progress sample cost the child its final
-  // measurement. The live lane therefore has its own bounded budget and gives
-  // up quickly instead of queueing.
-  const liveUsageCaptureLimiter = createUsageCaptureLimiter({ concurrency: 1, maxQueued: 8 });
+  // measurement. The live lane therefore has its own bounded budget. Its queue
+  // is first in, first out, and each sampler waits at most once, so every
+  // running session gets its turn however many run at the same time.
+  const liveUsageCaptureLimiter = createUsageCaptureLimiter({ concurrency: 1, maxQueued: 256 });
   const LIVE_USAGE_CAPTURE_DEADLINE_MS = 1_500;
-  const LIVE_USAGE_CAPTURE_QUEUE_DEADLINE_MS = 250;
+  const LIVE_USAGE_CAPTURE_QUEUE_DEADLINE_MS = 60_000;
 
-  async function readChildUsageArtifactLive(locator, resolvedCache = null) {
+  async function readChildUsageArtifactLive(locator, sampler) {
     return await runBoundedUsageCapture(liveUsageCaptureLimiter,
-      (signal) => readChildUsageArtifact(locator, signal, resolvedCache, { live: true }),
+      async (signal) => {
+        // A turn that settled while its sample waited gives up its slot.
+        if (sampler.stopped) return null;
+        const startedAt = performance.now();
+        try {
+          return await readChildUsageArtifact(locator, signal, sampler.resolvedCache,
+            { live: true, cursor: sampler.cursor });
+        } finally { sampler.workMs = performance.now() - startedAt; }
+      },
       { workDeadlineMs: LIVE_USAGE_CAPTURE_DEADLINE_MS, queueDeadlineMs: LIVE_USAGE_CAPTURE_QUEUE_DEADLINE_MS });
   }
 
@@ -17694,6 +17781,93 @@ export function createAcpChildTaskHost(options = {}) {
     }
   }
 
+  // An open conversation is read several times a second. Ordinary display reads
+  // reuse a recent sibling list and recent passing checkout checks. Resume
+  // preflight, complete-result reads and every action check again.
+  const READ_EVIDENCE_REUSE_MS = 5_000;
+  const READ_EVIDENCE_MAX_ENTRIES = 64;
+  const readEvidence = { siblings: new Map(), worktrees: new Map(), reviews: new Map() };
+  let readEvidenceSweep = null;
+  // Expired evidence is never reused, so an idle host must not keep it.
+  function expireReadEvidence() {
+    if (readEvidenceSweep !== null) return;
+    readEvidenceSweep = setTimeout(() => {
+      readEvidenceSweep = null;
+      let kept = false;
+      for (const map of Object.values(readEvidence)) for (const [id, entry] of map) {
+        if (entry.value !== undefined && performance.now() - entry.at >= READ_EVIDENCE_REUSE_MS) map.delete(id);
+        else kept = true;
+      }
+      if (kept) expireReadEvidence();
+    }, READ_EVIDENCE_REUSE_MS);
+    readEvidenceSweep.unref?.();
+  }
+  async function reuseReadEvidence(map, id, identity, load, keep) {
+    const entry = map.get(id);
+    if (entry !== undefined && entry.identity === identity &&
+        (entry.value === undefined || performance.now() - entry.at < READ_EVIDENCE_REUSE_MS)) return await entry.pending;
+    const next = { identity, at: performance.now(), value: undefined, pending: null };
+    next.pending = (async () => {
+      let value;
+      try { value = await load(); }
+      catch (error) {
+        if (map.get(id) === next) map.delete(id);
+        throw error;
+      }
+      // The age counts from before the check started, never from its end.
+      if (keep(value)) next.value = value;
+      else if (map.get(id) === next) map.delete(id);
+      return value;
+    })();
+    map.delete(id);
+    map.set(id, next);
+    while (map.size > READ_EVIDENCE_MAX_ENTRIES) map.delete(map.keys().next().value);
+    expireReadEvidence();
+    return await next.pending;
+  }
+  // A new session always adds its own history directory, whichever process
+  // creates it. A store without that directory gets no reuse.
+  async function siblingGeneration() {
+    try {
+      const info = await lstat(path.join(rootDir, "history"), { bigint: true });
+      return `${info.dev}:${info.ino}:${info.nlink}:${info.size}:${info.mtimeNs}`;
+    } catch { return Symbol("no history"); }
+  }
+  async function siblingsForDisplay(parentTaskId) {
+    return await reuseReadEvidence(readEvidence.siblings, parentTaskId, await siblingGeneration(),
+      async () => (await store.list({ parentTaskId }))?.children ?? [], Array.isArray).catch(() => []);
+  }
+  function rememberSiblings(parentTaskId, listed, at, identity) {
+    if (!Array.isArray(listed?.children) || listed.poll?.stale === true) return;
+    readEvidence.siblings.delete(parentTaskId);
+    readEvidence.siblings.set(parentTaskId, { identity, at, value: listed.children,
+      pending: Promise.resolve(listed.children) });
+    while (readEvidence.siblings.size > READ_EVIDENCE_MAX_ENTRIES) {
+      readEvidence.siblings.delete(readEvidence.siblings.keys().next().value);
+    }
+    expireReadEvidence();
+  }
+  async function verifyWorktreeForDisplay(child) {
+    const worktree = child?.worktree;
+    if (child?.targetMode !== "isolated-worktree" || worktree == null || worktree.lifecycleState === "removed") return child;
+    // A removed or replaced checkout, a switched branch and a changed Git
+    // configuration are noticed at once, whatever was reused.
+    const shape = await Promise.all(["", ".git", ".git/HEAD", ".git/config", ".git/objects"].map(entry =>
+      lstat(path.join(String(worktree.path), entry), { bigint: true })
+        .then(info => `${info.dev}:${info.ino}:${info.size}:${info.mtimeNs}:${info.ctimeNs}`, () => "absent")));
+    const verification = await reuseReadEvidence(readEvidence.worktrees, child.childId,
+      JSON.stringify([worktree, shape]),
+      async () => (await verifyLoadedWorktreeInspectionOnly(child)).worktreeVerification,
+      value => value === "verified");
+    return { ...child, worktreeVerification: verification };
+  }
+  async function reviewWindowForDisplay(child) {
+    // Each check saves a new record that differs only in its time. A new turn,
+    // a new baseline or a stale verdict changes the rest and is checked again.
+    const { verifiedAt: _checkedAt, ...window } = await readReviewWindow(child.childId) ?? {};
+    return await reuseReadEvidence(readEvidence.reviews, child.childId, JSON.stringify(window),
+      () => verifyReviewWindow(child), value => value !== null && value !== undefined && value.status !== "stale");
+  }
   // An "invalid" stamp is re-verified on every exact read: one transient or
   // rebase-epoch failure must never poison a checkout permanently. A passing
   // verification restores "active"; "removed" (path gone) stays terminal.
@@ -18484,7 +18658,7 @@ export function createAcpChildTaskHost(options = {}) {
   // Reads a child and enforces the parent binding plus restart reconciliation.
   // Returns `{ child }` or `{ error }`; never returns a child that belongs to
   // a different parent task.
-  async function loadBoundChild(childId, parentTaskId, { evidenceOnly = false, inspectionOnly = false, snapshotOnly = false, metadataOnly = false, resumePreflight = false, consumingResume = false, resolved = null } = {}) {
+  async function loadBoundChild(childId, parentTaskId, { evidenceOnly = false, inspectionOnly = false, snapshotOnly = false, metadataOnly = false, resumePreflight = false, consumingResume = false, freshChecks = true, resolved = null } = {}) {
     const readChild = () => store.read({ childId, ...(consumingResume ? { resumeParentTaskId: parentTaskId } : {}) });
     let child;
     if (resolved !== null && resolved !== undefined) {
@@ -18601,7 +18775,8 @@ export function createAcpChildTaskHost(options = {}) {
           worktreeVerification: verification, reconciliationDeferred: true };
       }
       try {
-        child = await verifyLoadedWorktreeInspectionOnly(child);
+        child = freshChecks ? await verifyLoadedWorktreeInspectionOnly(child)
+          : await verifyWorktreeForDisplay(child);
       } catch (error) {
         return { error: `child worktree could not be verified: ${errorMessage(error)}` };
       }
@@ -19903,6 +20078,7 @@ export function createAcpChildTaskHost(options = {}) {
       recordStartupPhase(rootDir, childId, "prompt-write-complete");
       await store.recordActivity({ childId, messageId, stage: "local-write-complete",
         transportRequestId: event.requestId, transportObservedAt: event.observedAt });
+      noteFollowUpLocalWrite(childId, messageId, true);
       dispatchWriteHooks.get(childId)?.("local-write-complete");
       return;
     }
@@ -19910,6 +20086,7 @@ export function createAcpChildTaskHost(options = {}) {
       ...(event.timedOut === true ? {} : { transportRequestId: event.requestId }),
       transportObservedAt: event.observedAt,
       transportResult: event.timedOut === true ? "callback-timeout" : "callback-error" });
+    noteFollowUpLocalWrite(childId, messageId, false);
   }
 
   async function recordFailedActivity(childId, messageId, adapterError = null,
@@ -20681,7 +20858,7 @@ export function createAcpChildTaskHost(options = {}) {
           return {
             kind: live.kind,
             status: live.status,
-            title: live.title ?? (child?.progress?.status !== "idle" ? child?.progress?.title : null) ?? null,
+            title: live.title ?? progressWrites.get(childId)?.title ?? (child?.progress?.status !== "idle" ? child?.progress?.title : null) ?? null,
             observedAt: live.observedAt ?? null,
             ...(live.toolClass ? { toolClass: live.toolClass } : {}),
           };
@@ -33482,8 +33659,11 @@ export function createAcpChildTaskHost(options = {}) {
       listCoalesced: lockTiming.coalesced,
     };
     const storeListStage = routeStage(rootDir, "list", "store-list");
+    const siblingsReadAt = performance.now();
+    const siblingsIdentity = await siblingGeneration();
     try {
       listed = await store.list({ parentTaskId }, { onLockTiming: timing => { lockTiming = timing; } });
+      rememberSiblings(parentTaskId, listed, siblingsReadAt, siblingsIdentity);
     } catch (error) {
       if (firstActivityScan) activityFirstLoadReconciled.delete(parentTaskId);
       // A poll that gave up on the root lock is a different failure from a
@@ -34357,8 +34537,9 @@ export function createAcpChildTaskHost(options = {}) {
       if (bound.refused) return fail(bound.refused);
       snapshot = { child: bound.child, messagePositions: snap.value?.messagePositions };
     }
+    const freshChecks = params.complete === true || params.resumePreflight === true;
     const bound = await loadBoundChild(childId, parentTaskId,
-      { evidenceOnly: true, snapshotOnly: true, resolved: snapshot?.child ?? resolved,
+      { evidenceOnly: true, snapshotOnly: true, freshChecks, resolved: snapshot?.child ?? resolved,
         resumePreflight: params.resumePreflight === true && !wantsTiming && params.includeHistory !== true });
     if (bound.error != null) {
       return fail(bound.error, bound.status == null ? undefined : { status: bound.status });
@@ -34385,6 +34566,9 @@ export function createAcpChildTaskHost(options = {}) {
       try {
         const recoveryDecision = await computeRecoveryDecision(bound.child, {
           parentTaskId,
+          siblings: params.resumePreflight === true ? null
+            : params.complete === true ? (await store.list({ parentTaskId }).catch(() => null))?.children ?? []
+              : await siblingsForDisplay(parentTaskId),
           resumeUnavailableReason,
         });
         bound.child = { ...bound.child, recoveryDecision };
@@ -34466,7 +34650,8 @@ export function createAcpChildTaskHost(options = {}) {
       }
       const hostCapableResult = bound.child.accessMode === "trusted-full-host";
       if (bound.child.targetMode === "read-only" && !hostCapableResult) {
-        const verifiedWindow = await verifyReviewWindow(bound.child);
+        const verifiedWindow = freshChecks
+          ? await verifyReviewWindow(bound.child) : await reviewWindowForDisplay(bound.child);
         if (verifiedWindow) {
           bound.child = { ...bound.child, reviewWindow: verifiedWindow };
           extras.reviewWindow = verifiedWindow;

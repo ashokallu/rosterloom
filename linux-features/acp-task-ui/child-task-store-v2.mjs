@@ -39,6 +39,11 @@ const LIST_STAT_BATCH = 128;
 const LIST_STAT_BUDGET_MS = 4;
 const LIST_INDEX_LIFETIME_MS = 60_000;
 const LIST_INDEX_SETTLED_MS = 2_000;
+// A streamed chunk is durable once its journal frame is. The record file is
+// only a checkpoint of that journal, and every reader replays the frames after
+// it, so a stream of chunks replaces the record once per this many frames.
+// Every other kind of write still publishes its own checkpoint.
+const CHUNK_CHECKPOINT_FRAMES = 16;
 // What tells a record file apart from the one that was read before.
 const recordSignatureOf = info => `${info.ino}:${info.size}:${info.mtimeNs}:${info.ctimeNs}`;
 const MAX_OUTPUT_LOOKBACK_PAGES = 64;
@@ -450,17 +455,36 @@ export function createChildTaskStore({ rootDir, fault, pollLockWaitMs } = {}) {
   // use, even if watch events are delayed. Also invalidate on in-place edits.
   // Only repeated lists pay for a watcher. Drop it on the first change and
   // periodically rebuild even on quiet stores (lost events / idle readers).
-  async function directoryVersion() {
+  async function rawDirectoryVersion() {
     const info = await fs.lstat(recordsDir, { bigint: true });
     if (!info.isDirectory()) throw journalError('STORE_CORRUPT', 'Unsafe records directory');
+    return { info, version: `${info.dev}:${recordSignatureOf(info)}` };
+  }
+  // A new child always adds its own history directory; replacing a record
+  // never does. The link count and size change with the entry even when two
+  // writes share a timestamp tick.
+  async function historyVersion() {
+    try {
+      const info = await fs.lstat(path.join(root, 'history'), { bigint: true });
+      return info.isDirectory() ? `${info.dev}:${info.nlink}:${recordSignatureOf(info)}` : null;
+    } catch { return null; }
+  }
+  // The directory identity this store left behind after its own last record
+  // replacement, with the history identity of that moment. While both still
+  // match, nobody else has added a child, however recent the replacement is.
+  let ownPublication = null;
+  async function directoryVersion() {
+    const { info, version } = await rawDirectoryVersion();
+    if (ownPublication !== null && ownPublication.version === version &&
+        ownPublication.history === await historyVersion()) return version;
     // Two writes can share a timestamp tick on a coarse filesystem. Wait
     // for the directory to settle before trusting a cross-process version.
     const now = Date.now();
     if (now - Number(info.mtimeMs) < LIST_INDEX_SETTLED_MS || now - Number(info.ctimeMs) < LIST_INDEX_SETTLED_MS) return null;
-    return `${info.dev}:${recordSignatureOf(info)}`;
+    return version;
   }
   function observeMembership(version) {
-    const entry = { version, byParent: null };
+    const entry = { version, byParent: null, members: null, history: null };
     let watcher, timer;
     function discard() {
       if (membership !== entry) return;
@@ -469,7 +493,13 @@ export function createChildTaskStore({ rootDir, fault, pollLockWaitMs } = {}) {
       watcher.close();
     }
     try {
-      watcher = fsSync.watch(recordsDir, { persistent: false }, discard);
+      // Replacing the record of a known child keeps its owner. The directory
+      // identity checked on every use still catches another writer.
+      watcher = fsSync.watch(recordsDir, { persistent: false }, (event, name) => {
+        if (entry.members !== null && typeof name === 'string' && (name.startsWith('.pending-') ||
+            (event === 'rename' && entry.members.has(name)))) return;
+        discard();
+      });
     } catch {
       // No watch capacity: keep the full, stat-validated scan.
       return null;
@@ -593,6 +623,28 @@ export function createChildTaskStore({ rootDir, fault, pollLockWaitMs } = {}) {
       forgetListSummary(listSummaryCache.keys().next().value);
     }
   }
+  // A streaming child commits a new head several times a second, and a derived
+  // view is only asked for at the current one. Each child keeps the views of
+  // its newest head, so an idle host does not hold superseded copies up to the
+  // byte limit.
+  // The two caches keep separate owners, so eviction in one cannot drop what
+  // the other still needs to retire. Returns false for a view of a superseded
+  // head, which no later read asks for.
+  const viewMemoOwners = new Map();
+  const pendingMemoOwners = new Map();
+  function retireOlderMemos(memoOwners, forgetMemo, owner, seq, key) {
+    let current = memoOwners.get(owner);
+    if (current !== undefined && seq < current.seq) return false;
+    if (current === undefined || seq > current.seq) {
+      for (const stale of current?.keys ?? []) forgetMemo(stale);
+      current = { seq, keys: new Set() };
+      memoOwners.delete(owner);
+      memoOwners.set(owner, current);
+      if (memoOwners.size > MAX_VIEW_MEMO) memoOwners.delete(memoOwners.keys().next().value);
+    }
+    current.keys.add(key);
+    return true;
+  }
   function forgetViewMemo(key) {
     viewMemoBytes -= viewMemoSizes.get(key) ?? 0;
     viewMemoSizes.delete(key);
@@ -602,6 +654,8 @@ export function createChildTaskStore({ rootDir, fault, pollLockWaitMs } = {}) {
     const bytes = Buffer.byteLength(JSON.stringify(view));
     forgetViewMemo(key);
     if (bytes > MAX_CACHE_SERIALIZED_BYTES) return;
+    const [kind, id, seq] = key.split('\u0000', 3);
+    if (!retireOlderMemos(viewMemoOwners, forgetViewMemo, `${kind}\u0000${id}`, Number(seq), key)) return;
     viewMemo.set(key, view);
     viewMemoSizes.set(key, bytes); viewMemoBytes += bytes;
     while (viewMemo.size > MAX_VIEW_MEMO || viewMemoBytes > MAX_CACHE_SERIALIZED_BYTES) {
@@ -617,6 +671,8 @@ export function createChildTaskStore({ rootDir, fault, pollLockWaitMs } = {}) {
     const bytes = Buffer.byteLength(JSON.stringify(verdict));
     forgetPendingMemo(key);
     if (bytes > MAX_CACHE_SERIALIZED_BYTES) return;
+    const [id, seq] = key.split('\u0000', 2);
+    if (!retireOlderMemos(pendingMemoOwners, forgetPendingMemo, id, Number(seq), key)) return;
     pendingMemo.set(key, verdict);
     pendingMemoSizes.set(key, bytes); pendingMemoBytes += bytes;
     while (pendingMemo.size > MAX_VIEW_MEMO || pendingMemoBytes > MAX_CACHE_SERIALIZED_BYTES) {
@@ -1045,9 +1101,24 @@ export function createChildTaskStore({ rootDir, fault, pollLockWaitMs } = {}) {
       ...(Number.isSafeInteger(state.agentReplies) ? { agentReplies: state.agentReplies } : {}) };
     // The legacy adapter saves and migrates through this publisher too.
     // Drop any index built before or during the asynchronous replacement.
-    membership?.discard();
-    try { await publishFile(pointer(state.record.childId), JSON.stringify(value), { replace: true }); }
-    finally { membership?.discard(); }
+    // Replacing the record of an already indexed child changes no owner, so
+    // the index moves to the new directory identity instead. Only the holder
+    // of the root lock can know that nothing else changed in between.
+    const index = membership;
+    const held = journalLockHeldInContext(root);
+    const before = held ? { version: (await rawDirectoryVersion()).version, history: await historyVersion() } : null;
+    const keep = index?.members?.has(`${state.record.childId}.json`) === true && before !== null &&
+      before.history !== null && index.version === before.version && index.history === before.history;
+    if (!keep) membership?.discard();
+    let published = false;
+    try { await publishFile(pointer(state.record.childId), JSON.stringify(value), { replace: true }); published = true; }
+    finally {
+      if (!published || !keep) membership?.discard();
+      ownPublication = published && before !== null && before.history !== null
+        ? { version: (await rawDirectoryVersion()).version, history: before.history } : null;
+      if (keep && published && membership === index) index.version = ownPublication.version;
+    }
+    state.projectedSeq = state.checkpointSeq;
     state.projectionIdentity = await fileIdentity(pointer(state.record.childId));
   }
   async function importLegacy(id, raw, legacy) {
@@ -1266,7 +1337,7 @@ export function createChildTaskStore({ rootDir, fault, pollLockWaitMs } = {}) {
     const state = { ...value, ...(projectedHold ? { outputReconciliation: projectedHold } : {}),
       ...projectionMessageCounts(parsed),
       cleanupReconciliation: sessionCleanupFromFrame(frame.body),
-      checkpointIncludesOutputReconciliation: Boolean(projectedHold),
+      checkpointIncludesOutputReconciliation: Boolean(projectedHold), projectedSeq: parsed.seq,
       seq: parsed.seq, hash: parsed.hash, checkpointSeq: parsed.seq, checkpointHash: parsed.hash };
     state.projectionIdentity = await fileIdentity(pointer(id));
     return { state, headSeq: head.seq };
@@ -1323,8 +1394,10 @@ export function createChildTaskStore({ rootDir, fault, pollLockWaitMs } = {}) {
       state.pendingChecked = false;
       state.pendingScanExhausted = false;
     }
+    let replayedCheckpointFrame = false;
     for (let seq = state.seq + 1; seq <= head.seq; seq++) {
       const frame = await log.readEntry(seq);
+      if (!['chunk', 'output-pending'].includes(frame.body.kind)) replayedCheckpointFrame = true;
       if (state.seq && frame.prev !== state.hash) throw journalError('STORE_CORRUPT', 'Checkpoint replay chain mismatch');
       apply(state, frame);
       await indexMessages(id, frame); await indexEvidence(id, frame);
@@ -1365,7 +1438,13 @@ export function createChildTaskStore({ rootDir, fault, pollLockWaitMs } = {}) {
       endIoRecovery(id);
       return candidate;
     }
-    if (state.output?.pending === undefined && (parsed.schema !== 2 || parsed.seq !== state.checkpointSeq || countsBackfilled))
+    // This store may have left the record a few chunks behind on purpose. Any
+    // other frame publishes at once, so replaying one means that publication
+    // failed and the record on disk still needs its repair.
+    const deferredCheckpoint = !replayedCheckpointFrame && parsed.schema === 2 && parsed.seq === state.projectedSeq &&
+      state.checkpointSeq - parsed.seq < CHUNK_CHECKPOINT_FRAMES;
+    if (state.output?.pending === undefined && (parsed.schema !== 2 || countsBackfilled ||
+        (parsed.seq !== state.checkpointSeq && !deferredCheckpoint)))
       await publishProjection(state);
     // The journal positions of the retained messages are resolved once here,
     // so every later read of this child carries them without another index
@@ -2166,8 +2245,12 @@ export function createChildTaskStore({ rootDir, fault, pollLockWaitMs } = {}) {
       }
       if (membership === index) {
         const version = await directoryVersion();
-        if (membership === index && index.version === version) index.byParent = groups;
-        else index.discard();
+        const history = await historyVersion();
+        if (membership === index && index.version === version) {
+          index.history = history;
+          index.byParent = groups;
+          index.members = new Set(names);
+        } else index.discard();
       }
     }
     return { children: children.sort((a, b) => a.childId.localeCompare(b.childId)),
@@ -3992,7 +4075,10 @@ export function createChildTaskStore({ rootDir, fault, pollLockWaitMs } = {}) {
     if (kind !== 'output-pending') {
       candidate.checkpointSeq = ack.seq; candidate.checkpointHash = ack.hash;
       candidate.checkpointIncludesOutputReconciliation = false;
-      await publishProjection(candidate);
+      const deferCheckpoint = kind === 'chunk' && state.pendingOutput === undefined &&
+        state.output?.pending === undefined && Number.isSafeInteger(state.projectedSeq) &&
+        ack.seq - state.projectedSeq < CHUNK_CHECKPOINT_FRAMES;
+      if (!deferCheckpoint) await publishProjection(candidate);
     }
     await indexEvidence(childId, frame); remember(childId, candidate); return ack;
   });

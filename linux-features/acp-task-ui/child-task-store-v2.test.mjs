@@ -3097,3 +3097,41 @@ test("a custody rebind release never lifts another hold", async t => {
     await assert.rejects(fx.release(), { code: "RESUME_RECONCILIATION_REQUIRED" });
   });
 });
+
+test('streamed chunks share checkpoints without losing output to a cold or concurrent store', async t => {
+  const rootDir = await fixture(t), store = createChildTaskStore({ rootDir });
+  const { childId, messageId } = await store.create(input);
+  const jobId = 'core:job-1', digestOf = text => createHash('sha256').update(text).digest('hex');
+  const pointer = path.join(rootDir, 'children', `${childId}.json`);
+  const append = (writer, ordinal) => writer.appendEvidence({ childId, kind: 'chunk', promptMessageId: messageId, jobId,
+    fragments: [{ ordinal, text: `part ${ordinal};`, sha256: digestOf(`part ${ordinal};`) }] });
+  const expected = count => Array.from({ length: count }, (_, ordinal) => `part ${ordinal};`).join('');
+  let checkpoints = 0, previous = await fs.readFile(pointer, 'utf8');
+  for (let ordinal = 0; ordinal < 40; ordinal += 1) {
+    await append(store, ordinal);
+    const current = await fs.readFile(pointer, 'utf8');
+    if (current !== previous) checkpoints += 1;
+    previous = current;
+  }
+  assert.ok(checkpoints >= 2 && checkpoints <= 4, 'every chunk rewrote the checkpoint, or none did');
+  // A crash here leaves the checkpoint behind the journal. A cold store must
+  // still see every acknowledged chunk.
+  const cold = createChildTaskStore({ rootDir });
+  const head = (await store.read({ childId })).child.historyHead;
+  assert.deepEqual((await cold.read({ childId })).child.historyHead, head);
+  assert.equal((await cold.list({ parentTaskId: input.parentTaskId })).children[0].childId, childId);
+  // Another process continues the same output, and the first one follows it.
+  await append(cold, 40);
+  await append(store, 41);
+  const text = expected(42);
+  await cold.appendEvidence({ childId, kind: 'turn-final', promptMessageId: messageId, jobId, complete: true,
+    fragments: 42, bytes: Buffer.byteLength(text), sha256: digestOf(text), finalMessageId: 'reply' });
+  for (const reader of [store, cold, createChildTaskStore({ rootDir })]) {
+    const { child } = await reader.read({ childId });
+    assert.equal(child.durableOutput.partial, false);
+    assert.equal(child.durableOutput.bytes, Buffer.byteLength(text));
+    const stored = (await reader.readHistory({ childId, limit: 100 })).entries
+      .flatMap(entry => entry.body.kind === 'chunk' ? entry.body.fragments : []).map(fragment => fragment.text).join('');
+    assert.equal(stored, text);
+  }
+});

@@ -449,6 +449,38 @@ for the file lock as `lockFlockMs`, the time spent inside the lock as
 recorded with the lock as `lockQueueDepth`, and whether the poll joined an
 in-flight poll instead of running its own as `listCoalesced`.
 
+All sessions share that root lock, so output that only feeds the display is
+batched while turns run:
+
+- Tool progress reaches the panel from memory. The first update of a turn is
+  written promptly and later updates at most every 15 seconds. The end of a
+  turn writes its own final progress. A crash can lose only the newest
+  progress title. A refused extension request is written promptly as its own
+  record, and a later update does not replace it.
+- Streamed text is flushed every 250 ms. The interval grows by 50 ms for each
+  concurrently streaming session above five, up to two seconds, and a crash can
+  lose at most the text that is not yet flushed. Text that pauses is still
+  flushed after 250 ms, so the end of a turn does not wait for the longer
+  interval.
+- A flushed chunk is durable in the journal. The child's record is replaced
+  once per 16 chunk frames, and every reader replays the frames after it.
+
+Ordinary display reads reuse the chat's sibling list and a passing checkout
+check for up to five seconds. A replaced checkout, replaced Git storage, a
+switched branch or a new session in the chat ends the reuse at once. A resume
+check, a complete-result read and every action check again. Expired evidence is
+released while the host is idle.
+
+Two provider-free benchmarks cover this. `host-session-scale-bench.mjs`
+measures the list and read routes with many working sessions, and how long
+streamed text waits before it is durable. `host-idle-retention-bench.mjs`
+measures the host memory that idle sessions keep.
+
+A claimed follow-up reads as `sending` with delivery `dispatching`. Its
+completed local write changes that to `sent` with delivery
+`local-write-complete` while the turn still runs. That is not a provider
+receipt. A prompt that may have been contacted is never queued again.
+
 The renderer measures its own poll: how long the host took, how long the
 render took, how many cards the page shows and how many of them were
 rebuilt. It reports those numbers with the next poll, and the service
@@ -1043,7 +1075,12 @@ rather than measuring something of its own.
 The tokens and the rate are published while the turn is still running. The
 host reads the child's own session artifact every four seconds during the
 turn and writes what it finds to the `usageLive` record beside the settled
-`usageTokens` and `usageSpeed`.
+`usageTokens` and `usageSpeed`. A line-based artifact is read incrementally in
+a separate thread: each sample parses only the lines added since the last one.
+Before it continues a changed file it compares a digest of everything it
+already parsed, so a replaced, truncated or rewritten file starts again.
+Sessions take turns on one reader, and an artifact that is slow to read is sampled less often, at least every 30
+seconds. The settled measurement always reads the whole artifact.
 
 The in-progress measurement is a partial view of the same tier, so it carries
 the same units and the same method label as the numbers that replace it. It

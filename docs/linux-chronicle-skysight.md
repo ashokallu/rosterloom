@@ -38,11 +38,16 @@ permission probes remain read-only with respect to daemon startup and capture.
 
 ## Runtime Locations
 
-- Runtime state: `$XDG_RUNTIME_DIR/skysight`
+- Runtime state: `/tmp/codex-skysight-<uid>`, private to the user and shared by
+  the app and its MCP servers. An MCP sandbox may not be able to write
+  `$XDG_RUNTIME_DIR`. Set `CODEX_SKYSIGHT_RUNTIME_DIR` to an absolute path to
+  use another directory. The helper falls back to `$XDG_RUNTIME_DIR/skysight`
+  when the variable is unset, so set it to the same directory when you run the
+  helper from a terminal.
 - Chronicle-compatible resources:
   `${CODEX_HOME:-$HOME/.codex}/memories/extensions/chronicle/resources`
 - Segment evidence:
-  `$XDG_RUNTIME_DIR/skysight/segments/<timestamp>-linux-activity/`
+  `<runtime state>/segments/<timestamp>-linux-activity/`
 
 Each segment writes:
 

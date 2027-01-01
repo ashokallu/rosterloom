@@ -2382,6 +2382,10 @@ function acpTaskInlineFactory() {
   function liveActivitySnapshot(state) {
     return !state.storedOnly && freshSnapshot(state);
   }
+  function busyDisplaySnapshot(state, storedOnly) {
+    return state.snapshotBusy === true && state.snapshotFailed === true && (storedOnly || !state.storedOnly) &&
+      recentActivityTime(state.snapshotAt, LIVE_ACTIVITY_MS);
+  }
   function liveActivityCard(state, card) {
     return liveActivitySnapshot(state) && card.data.savedFallback !== true;
   }
@@ -3850,6 +3854,13 @@ function acpTaskInlineFactory() {
     });
     card.allMessages = mergeMessages(card.allMessages, detail.messages);
     updateMessageSummary(card);
+    var promptEfforts = rememberPromptEfforts(card);
+    // A collapsed card keeps its evidence current without message nodes. The
+    // next opening builds them from that evidence.
+    if (card.element && card.element.open === false) {
+      card.messages.replaceChildren();
+      return;
+    }
     var messages = card.allMessages.filter(function (item) {
       return item && typeof item === "object" && typeof item.messageId === "string" &&
         (item.actor === "codex" || item.actor === "user" || item.actor === "agent") &&
@@ -3891,7 +3902,6 @@ function acpTaskInlineFactory() {
     var followUpItems = getFollowUpItems(detail, card.data);
     var offset = total - inMemory;
     var renderStart = Math.max(0, start - offset);
-    var promptEfforts = rememberPromptEfforts(card);
     for (var i = renderStart; i < inMemory; i++) {
       var message = messages[i];
       var effortText = messageEffortText(message, promptEfforts);
@@ -4016,7 +4026,7 @@ function acpTaskInlineFactory() {
     }
     previousEntries.forEach(function (entry) { entry.remove(); });
   }
-  function renderDetail(state, card, value, preservePage) {
+  function renderDetail(state, card, value, preservePage, readContext) {
     if (!active(state) || !card.element.isConnected &&
         !(card.readAllowedCandidate === true)) return;
     var detail = value && value.child;
@@ -4033,6 +4043,12 @@ function acpTaskInlineFactory() {
       card.readFollowUps = value.followUps;
     }
     card.detail = detail;
+    // Every row and banner drawn below compares this evidence with the current
+    // list, so they need to know when it was read before they are drawn.
+    if (readContext) {
+      detail.listSummaryAtRead = readContext.listSummaryAtRead;
+      detail.readSequence = readContext.readSequence;
+    }
     card.detailStoredOnly = value.storedOnly === true;
     card.liveInterruptControl = card.detailStoredOnly ? value.liveInterruptControl : null;
     card.detailStale = false;
@@ -4244,7 +4260,74 @@ function acpTaskInlineFactory() {
 
     return false;
   }
+  // Evidence order for one detail read against later events. A read's sequence
+  // is compared with a send receipt's so a snapshot taken before the receipt
+  // never speaks for it.
+  var evidenceSequence = 0;
+  function followUpSummaryKey(summary) {
+    return summary && typeof summary === "object"
+      ? JSON.stringify([summary.schema, summary.queueLength, summary.draining, summary.state,
+        summary.recent, summary.journalError ?? null, summary.recoveryPending === true]) : null;
+  }
+  // The list carries counts only. Once it has moved on from what it said when
+  // this detail was requested, and it reports nothing waiting, the detail's
+  // "queued" rows are out of date.
+  function followUpQueueDrainedSince(detail, data) {
+    if (!detail || detail.listSummaryAtRead === undefined || !data) return false;
+    var summary = data.followUps;
+    if (followUpSummaryKey(summary) === detail.listSummaryAtRead) return false;
+    if (!summary || typeof summary !== "object") return true;
+    return summary.queueLength === 0 && summary.recoveryPending !== true && !summary.journalError && !summary.blocked;
+  }
+  // A queue row is an admission snapshot. Newer evidence for the same message
+  // overrides "queued" and "sending". Failed and interrupted rows keep their own
+  // outcome. An explicit uncertain delivery yields only to proof recorded after
+  // it, never to an older write or an emptied queue. Nothing here resends.
+  function reconcileFollowUpItem(item, activity, drained) {
+    var st = item.state || item.status || item.delivery;
+    if (st !== "queued" && st !== "sending" && st !== "dispatching") return item;
+    if (item.error || item.delivery === "failed" || item.delivery === "not-dispatched") return item;
+    var uncertain = item.delivery === "uncertain" || item.delivery === "invoked-unconfirmed" ||
+      item.delivery === "local-write-unconfirmed";
+    var id = item.messageId || item.id;
+    var since = timeValue(item.startedAt || item.queuedAt);
+    var latest = null;
+    for (var i = activity.length - 1; id && i >= 0; i--) {
+      var event = activity[i];
+      if (!event || event.messageId !== id) continue;
+      var at = timeValue(event.at);
+      // An event older than this attempt belongs to an earlier one.
+      if (!(since && at && at < since)) latest = event;
+      break;
+    }
+    var stageName = latest && latest.stage;
+    if (uncertain) {
+      // A sending row's marker dates from its claim; other rows need the time
+      // the uncertainty was recorded. Without an order, stay uncertain.
+      var doubtedAt = timeValue(item.settledAt || item.updatedAt || (st !== "queued" ? item.startedAt : null));
+      if (!(doubtedAt && latest && timeValue(latest.at) > doubtedAt)) return item;
+    }
+    var next = null;
+    if (stageName === "local-write-complete") next = { state: "sent", delivery: "local-write-complete" };
+    else if (stageName === "response-observed" || stageName === "complete") next = { state: "delivered", delivery: stageName };
+    // The agent answered and something later failed: both facts are kept.
+    else if (stageName === "failed-after-response") next = { state: "failed", delivery: "response-observed" };
+    else if (stageName === "failed-unconfirmed" && latest.prelaunchInterrupted === true)
+      next = { state: "interrupted-not-dispatched", delivery: "not-dispatched" };
+    else if (stageName === "local-write-unconfirmed" || stageName === "failed-unconfirmed")
+      next = { state: "interrupted-uncertain", delivery: "local-write-unconfirmed" };
+    else if (!uncertain && stageName === "adapter-invoked" && st === "queued") next = { state: "sending", delivery: undefined };
+    else if (!uncertain && drained && st === "queued" && (!latest || stageName === "recorded"))
+      next = { state: "left-queue", delivery: undefined };
+    return next ? Object.assign({}, item, next, { status: undefined }) : item;
+  }
   function getFollowUpItems(detail, data) {
+    var items = collectFollowUpItems(detail, data);
+    var activity = Array.isArray(detail && detail.activity) ? detail.activity : [];
+    var drained = followUpQueueDrainedSince(detail, data);
+    return items.map(function (item) { return reconcileFollowUpItem(item, activity, drained); });
+  }
+  function collectFollowUpItems(detail, data) {
     var raw = [];
     // A fresh exact read supersedes an older list snapshot of the same item.
     var sources = [data && data.followUps, detail && detail.followUps];
@@ -4338,6 +4421,8 @@ function acpTaskInlineFactory() {
     // its delivery field records the terminal outcome. Delivery is the later
     // fact: never render an already-settled/old row as still waiting.
     if (st === "dispatching") st = "sending";
+    if (st === "left-queue") return { status: st, reason: "", severity: "sending",
+      text: "Left the send queue; checking delivery…" };
     if (st === "queued" && typeof itm.delivery === "string" && itm.delivery !== "queued") {
       if (itm.delivery === "delivered" || itm.delivery === "response-observed" ||
           itm.delivery === "complete" || itm.delivery === "local-write-complete") st = "delivered";
@@ -4358,6 +4443,7 @@ function acpTaskInlineFactory() {
     var text = interrupted ? "Follow-up interrupted before dispatch: " + (reason || "not dispatched") :
       st === "interrupted-uncertain" ? "Follow-up interrupted; delivery uncertain: " + (reason || "status unknown") :
       uncertain ? "Follow-up delivery uncertain" + (reason ? ": " + reason : ".") :
+      failed && observed ? "Agent response observed; a later operation failed" + (reason ? ": " + reason : ".") :
       failed ? "Follow-up failed: " + (reason || "host rejected follow-up") :
       reply ? "Agent reply received." : observed ? "Agent response observed." :
       settled ? "Follow-up settled; provider receipt not independently confirmed." :
@@ -4523,8 +4609,23 @@ function acpTaskInlineFactory() {
       return it && (it.messageId || it.id) === queuedEditing.messageId && followUpPresentation(it).status === "queued";
     });
     if (queuedEditing !== null && !keepQueuedEditor) card.queuedEditor = null;
-    if (card.followupList && !keepQueuedEditor) {
-      card.followupList.replaceChildren();
+    var editorRow = keepQueuedEditor && card.followupList
+      ? Array.from(card.followupList.children || []).find(function (child) {
+        return child.getAttribute?.("data-acp-followup-item") === queuedEditing.messageId;
+      }) || null : null;
+    // The row being edited stays attached, so focus and the draft survive while
+    // every other row follows the queue.
+    if (card.followupList && (!keepQueuedEditor || editorRow && typeof editorRow.remove === "function")) {
+      if (editorRow) Array.from(card.followupList.children).forEach(function (child) {
+        if (child !== editorRow) child.remove();
+      });
+      else card.followupList.replaceChildren();
+      var passedEditor = false;
+      var placeQueueRow = function (element) {
+        if (editorRow && !passedEditor && typeof card.followupList.insertBefore === "function")
+          card.followupList.insertBefore(element, editorRow);
+        else card.followupList.appendChild(element);
+      };
       if (recoverySource) {
         var recoveryBusy = recoverySource.journalError === "STORE_BUSY";
         var recoveryRow = node("div");
@@ -4540,7 +4641,7 @@ function acpTaskInlineFactory() {
         recoveryRow.appendChild(node("span", "Time not recorded"));
         recoveryRow.appendChild(node("span", " · "));
         recoveryRow.appendChild(recoveryStatus);
-        card.followupList.appendChild(recoveryRow);
+        placeQueueRow(recoveryRow);
       }
       var knownMessages = new Set((Array.isArray(detail && detail.messages) ? detail.messages : [])
         .map(function (message) { return message && message.messageId; }).filter(Boolean));
@@ -4548,6 +4649,7 @@ function acpTaskInlineFactory() {
         var itm = items[k];
         var row = node("div");
         var itemId = itm.messageId || itm.id || ("item-" + k);
+        if (editorRow && itemId === queuedEditing.messageId) { passedEditor = true; continue; }
         if (knownMessages.has(itemId)) continue;
         row.setAttribute("data-acp-followup-item", itemId);
         var presentation = followUpPresentation(itm);
@@ -4748,7 +4850,7 @@ function acpTaskInlineFactory() {
           actions.appendChild(actionStatus);
           row.appendChild(actions);
         }
-        card.followupList.appendChild(row);
+        placeQueueRow(row);
       }
     }
 
@@ -4782,7 +4884,7 @@ function acpTaskInlineFactory() {
         for (var a = 0; a < acts.length; a++) {
           var act = acts[a];
           if (!act || act.messageId !== pendingDraft.messageId) continue;
-          if (act.stage === "response-observed" || act.stage === "complete" ||
+          if (act.stage === "response-observed" || act.stage === "complete" || act.stage === "failed-after-response" ||
               ["local-write-complete", "delivered", "response-observed", "complete"].includes(act.delivery)) {
             pendingConfirmed = true;
             break;
@@ -4871,7 +4973,14 @@ function acpTaskInlineFactory() {
             card.lastSentAt = null;
             return;
           }
-          if (supStage === "local-write-unconfirmed" || supStage === "failed-unconfirmed" || supStage === "failed-after-response") {
+          if (supStage === "failed-after-response") {
+            card.sendStatus.setAttribute("data-acp-send-state", "failed");
+            card.sendStatus.textContent = supLabel + ": agent response observed; a later operation failed. Earlier follow-up failure is historical.";
+            card.lastSentMessageId = null;
+            card.lastSentAt = null;
+            return;
+          }
+          if (supStage === "local-write-unconfirmed" || supStage === "failed-unconfirmed") {
             card.sendStatus.setAttribute("data-acp-send-state", "uncertain");
             card.sendStatus.textContent = supLabel + " delivery uncertain (" + stage(supStage, supEvent) + "). Earlier follow-up failure is historical.";
             card.lastSentMessageId = null;
@@ -4967,7 +5076,9 @@ function acpTaskInlineFactory() {
       }
       if (recStatus === "failed" || targetItem.error) {
         card.sendStatus.setAttribute("data-acp-send-state", "failed");
-        card.sendStatus.textContent = followLabel + " failed: " + (reason || "host rejected follow-up");
+        card.sendStatus.textContent = targetItem.delivery === "response-observed"
+          ? followLabel + ": agent response observed; a later operation failed" + (reason ? ": " + reason : ".")
+          : followLabel + " failed: " + (reason || "host rejected follow-up");
         return;
       }
       if (recStatus === "reply" || recStatus === "replied" || recStatus === "completed" || targetItem.replyMessageId) {
@@ -4978,6 +5089,16 @@ function acpTaskInlineFactory() {
       if (recStatus === "queued") {
         card.sendStatus.setAttribute("data-acp-send-state", "queued");
         card.sendStatus.textContent = followLabel + " queued; not sent to the provider yet. It sends once the session is free and its authorization still holds.";
+        return;
+      }
+      if (recStatus === "left-queue") {
+        card.sendStatus.setAttribute("data-acp-send-state", "pending");
+        card.sendStatus.textContent = followLabel + " left the send queue; checking delivery…";
+        return;
+      }
+      if (recStatus === "held") {
+        card.sendStatus.setAttribute("data-acp-send-state", "pending");
+        card.sendStatus.textContent = followLabel + " held; not sent to the provider" + (reason ? ": " + reason : ".");
         return;
       }
       if (recStatus === "sending") {
@@ -5008,9 +5129,16 @@ function acpTaskInlineFactory() {
       return;
     }
 
-    var messages = Array.isArray(detail && detail.messages) ? detail.messages : [];
+    var messages = followUpConversationMessages(card, detail);
     var promptIdx = messages.findIndex(function (m) { return m && m.messageId === card.lastSentMessageId; });
     if (promptIdx === -1) {
+      // A read made after the receipt no longer lists the message as waiting.
+      if (currentSendState === "queued" && !targetItem && detail && detail.followUps &&
+          detail.followUps.recoveryPending !== true && !detail.followUps.journalError &&
+          detail.readSequence > card.receiptSequence) {
+        card.sendStatus.setAttribute("data-acp-send-state", "pending");
+        card.sendStatus.textContent = followLabel + " left the send queue; checking delivery…";
+      }
       return;
     }
 
@@ -5047,6 +5175,17 @@ function acpTaskInlineFactory() {
       card.sendStatus.textContent = followLabel === "Follow-up" ? "Agent reply received." : followLabel + " reply received.";
       card.lastSentMessageId = null;
       card.lastSentAt = null;
+    } else if (!targetItem && (currentSendState === "queued" || currentSendState === "sending" || currentSendState === "pending")) {
+      // The queue row is gone; the message's own call activity still speaks.
+      if (effectiveActivity && ["local-write-complete", "response-observed", "complete"].includes(effectiveActivity.stage)) {
+        card.sendStatus.setAttribute("data-acp-send-state", "delivered");
+        card.sendStatus.textContent = effectiveActivity.stage === "local-write-complete"
+          ? followLabel + " delivered to local transport; provider receipt unconfirmed."
+          : "Agent response observed.";
+      } else if (effectiveActivity && effectiveActivity.stage === "adapter-invoked" && currentSendState === "queued") {
+        card.sendStatus.setAttribute("data-acp-send-state", "sending");
+        card.sendStatus.textContent = "Sending follow-up…";
+      }
     }
   }
   // The activity panel can skip the explicit current-checkout confirmation only
@@ -6039,16 +6178,18 @@ function acpTaskInlineFactory() {
     // the outcome banner does not keep showing an older item. Pending or
     // busy recovery is queue state with no item change, so it keys the
     // refresh alongside the item counts.
-    var followUpSummary = card.data && card.data.followUps && typeof card.data.followUps === "object"
-      ? JSON.stringify([card.data.followUps.schema, card.data.followUps.queueLength,
-        card.data.followUps.draining, card.data.followUps.state, card.data.followUps.recent,
-        card.data.followUps.journalError ?? null, card.data.followUps.recoveryPending === true]) : null;
-    if (followUpSummary !== null && card.followUpSummaryKey !== undefined &&
-        followUpSummary !== card.followUpSummaryKey && !card.reading && !card.sending &&
-        card.element.isConnected && active(state)) {
-      readChild(state, card, { force: true, automatic: true });
-    }
+    var followUpSummary = followUpSummaryKey(card.data && card.data.followUps);
+    var summaryMoved = card.followUpSummaryKey !== undefined && followUpSummary !== card.followUpSummaryKey;
     card.followUpSummaryKey = followUpSummary;
+    if (summaryMoved) {
+      // A read or send in flight cannot be trusted to include this change, so
+      // remember it until a read that started afterwards succeeds.
+      card.followUpRefreshWanted = true;
+      // Message rows follow the same evidence as the banner.
+      if (card.detail && card.messages) renderMessages(state, card);
+      if (!card.reading && !card.sending && card.element.isConnected && active(state))
+        queueCardReads(state, [card], true, true);
+    }
     return { resumeForFollowUp: resumeForFollowUp };
   }
   // Host-observed adapter identity for the card's readiness key; kept
@@ -6317,6 +6458,7 @@ function acpTaskInlineFactory() {
       clearSentDraft(card, sentRaw);
       card.ack.checked = false;
       card.lastSentMessageId = result.messageId || null;
+      card.receiptSequence = ++evidenceSequence;
       if (reopen) {
         card.sendStatus.setAttribute("data-acp-send-state", "delivered");
         card.sendStatus.textContent = "Linked replacement started.";
@@ -6332,6 +6474,9 @@ function acpTaskInlineFactory() {
         card.sendStatus.setAttribute("data-acp-send-state", "pending");
         card.sendStatus.textContent = "Follow-up accepted locally; transport delivery unconfirmed.";
       }
+      // A detail read that landed before this receipt may already show the
+      // message past the queue.
+      if (isQueued && card.detail) updateSendStatusOnDetail(state, card, card.detail);
       if (reopen) load(state); else if (card.element.isConnected) readChild(state, card, { force: true });
     }, function (error) {
       if (active(state) && state.cards.get(childId) === card) {
@@ -6898,6 +7043,135 @@ function acpTaskInlineFactory() {
       }
     });
   }
+  // Inline and Workbench placements of one chat ask for the same evidence at the
+  // same time. An identical automatic read in flight is shared, never cached.
+  // One the host has not answered within the slot lease is not joined again.
+  var sharedReads = new Map();
+  function sharedRead(host, params, evidence) {
+    if (evidence === null) return host.read(params);
+    var key = JSON.stringify(params) + evidence;
+    var entry = sharedReads.get(key);
+    if (!entry || entry.host !== host || Date.now() - entry.startedAt >= TIMING_SLOT_LEASE_MS) {
+      entry = { host: host, startedAt: Date.now(), sequence: ++evidenceSequence, reply: Promise.resolve(host.read(params)) };
+      sharedReads.set(key, entry);
+      var release = function () { if (sharedReads.get(key) === entry) sharedReads.delete(key); };
+      entry.reply.then(release, release);
+      return entry.reply;
+    }
+    // A placement that joins gets its own copy, dated by when the request started.
+    return entry.reply.then(function (result) {
+      return result && typeof result === "object" ? { ...result, acpReadSequence: entry.sequence,
+        child: result.child && { ...result.child } } : result;
+    });
+  }
+  // Timing metadata is secondary. Every panel and chat in this window shares a
+  // small number of page reads; chats take turns, and a card keeps its place in
+  // line when a newer walk replaces its queued one.
+  var TIMING_READ_CONCURRENCY = 2;
+  var TIMING_SLOT_LEASE_MS = 30000;
+  var TIMING_SKIPPED = {};
+  var activeTimingReads = 0;
+  var timingQueues = new Map();
+  function withTimingSlot(chat, owner, start) {
+    return new Promise(function (resolve, reject) {
+      var queue = timingQueues.get(chat);
+      if (!queue) timingQueues.set(chat, queue = new Map());
+      var replaced = queue.get(owner);
+      queue.set(owner, { start: start, resolve: resolve, reject: reject });
+      if (replaced) replaced.resolve(TIMING_SKIPPED);
+      pumpTimingReads();
+    });
+  }
+  function pumpTimingReads() {
+    while (activeTimingReads < TIMING_READ_CONCURRENCY && timingQueues.size) {
+      var turn = timingQueues.entries().next().value;
+      var chat = turn[0], queue = turn[1];
+      var first = queue.entries().next().value;
+      queue.delete(first[0]);
+      timingQueues.delete(chat);
+      if (queue.size) timingQueues.set(chat, queue);
+      runTimingRead(first[1]);
+    }
+  }
+  function runTimingRead(job) {
+    activeTimingReads += 1;
+    var held = true, lease = null;
+    function release() {
+      if (!held) return;
+      held = false;
+      if (lease !== null) clearTimeout(lease);
+      activeTimingReads -= 1;
+      pumpTimingReads();
+    }
+    var reply;
+    try { reply = Promise.resolve(job.start()); } catch (error) { reply = Promise.reject(error); }
+    // A host that never answers must not stop timing everywhere.
+    lease = setTimeout(release, TIMING_SLOT_LEASE_MS);
+    reply.then(function (value) { release(); job.resolve(value); }, function (error) { release(); job.reject(error); });
+  }
+  // Card reads finish one by one; draw the page once per frame for all of them.
+  function scheduleQuietRender(state) {
+    if (typeof requestAnimationFrame !== "function" || document.visibilityState !== "visible") {
+      renderPage(state, undefined, undefined, { quiet: true });
+      return;
+    }
+    if (state.quietRenderQueued) return;
+    state.quietRenderQueued = true;
+    requestAnimationFrame(function () {
+      state.quietRenderQueued = false;
+      if (active(state)) renderPage(state, undefined, undefined, { quiet: true });
+    });
+  }
+  // A few detail reads at a time: every one is host work on the app's main
+  // process, and cards with no messages yet go first.
+  var CARD_READ_CONCURRENCY = 4;
+  // An automatic read needs a current list; an explicit refresh of the same
+  // card keeps its own authority when the two meet in the queue.
+  function queueCardReads(state, cards, forceDetails, automatic) {
+    var queue = state.cardReadQueue || (state.cardReadQueue = new Map());
+    cards.forEach(function (card) {
+      var queued = queue.get(card);
+      var force = forceDetails || card.followUpRefreshWanted === true;
+      var explicit = forceDetails === true && automatic !== true;
+      queue.set(card, { force: force || queued !== undefined && queued.force,
+        automatic: !explicit && (queued === undefined || queued.automatic) });
+    });
+    pumpCardReads(state);
+  }
+  function pumpCardReads(state) {
+    var queue = state.cardReadQueue;
+    while (queue && queue.size && (state.activeCardReads || 0) < CARD_READ_CONCURRENCY) {
+      var next = null;
+      for (var candidate of queue.keys()) {
+        if (!next) next = candidate;
+        if (!candidate.detail) { next = candidate; break; }
+      }
+      var request = queue.get(next);
+      queue.delete(next);
+      if (!active(state) || state.cards.get(next.data.childId) !== next || !next.element.open && !next.followUpRefreshWanted) continue;
+      // A card that is already reading only notes the request. Taking a slot to
+      // wait for that read would let unanswered cards fill the queue again.
+      if (next.reading) {
+        readChild(state, next, { preservePage: true, force: request.force, automatic: request.automatic });
+        continue;
+      }
+      state.activeCardReads = (state.activeCardReads || 0) + 1;
+      startCardRead(state, next, request);
+    }
+  }
+  function startCardRead(state, card, request) {
+    var held = true, lease = null;
+    function done() {
+      if (!held) return;
+      held = false;
+      clearTimeout(lease);
+      state.activeCardReads -= 1;
+      pumpCardReads(state);
+    }
+    // A host that never answers must not stop the other cards.
+    lease = setTimeout(done, TIMING_SLOT_LEASE_MS);
+    readChild(state, card, { preservePage: true, force: request.force, automatic: request.automatic, queued: true }).then(done, done);
+  }
   function detailRevision(item) {
     var activity = item.lastActivity || {};
     return JSON.stringify([item.status, item.activityState, activity.messageId, activity.stage, activity.at,
@@ -6934,7 +7208,7 @@ function acpTaskInlineFactory() {
       // a full render rebuilds every card in the list, and each rebuild costs
       // a style recalc and a layout pass for the window.
       card.renderSignature = null;
-      renderPage(state, undefined, undefined, { quiet: true });
+      scheduleQuietRender(state);
       return;
     }
     var generation = card.timingGeneration = (card.timingGeneration || 0) + 1;
@@ -6969,16 +7243,23 @@ function acpTaskInlineFactory() {
       // a full render rebuilds every card in the list, and each rebuild costs
       // a style recalc and a layout pass for the window.
       card.renderSignature = null;
-      renderPage(state, undefined, undefined, { quiet: true });
+      scheduleQuietRender(state);
     }
     function step() {
       if (!owned()) return Promise.resolve();
       if (foregroundPending()) return new Promise(function (resolve) { setTimeout(resolve, 50); }).then(step);
       var before = cursor;
-      return host.read({ conversationId: state.taskId, childId: card.data.childId,
+      var params = { conversationId: state.taskId, childId: card.data.childId,
         historyView: "timing", ...(before === null ? {} : { historyBeforeSeq: before }),
-        historyLimit: 128 }).then(function (result) {
-        if (!owned()) return;
+        historyLimit: 128 };
+      var evidence = JSON.stringify([detailRevision(card.data), state.acpEpoch, !taskAcpOn(state.taskId)]);
+      // The same page already in flight for another placement costs no slot.
+      var joining = sharedReads.has(JSON.stringify(params) + evidence);
+      // Ownership is checked again when the turn comes: a collapsed, replaced or
+      // invalidated walk never reaches the host.
+      var start = function () { return owned() ? sharedRead(host, params, evidence) : TIMING_SKIPPED; };
+      return (joining ? Promise.resolve(start()) : withTimingSlot(state.taskId, card, start)).then(function (result) {
+        if (result === TIMING_SKIPPED || !owned()) return;
         if (result && typeof result.error === "string" && result.error !== "") throw new Error(result.error);
         var page = result && (result.history || result.child && result.child.history);
         if (!page || !Array.isArray(page.entries)) throw new Error("Timing history is unavailable");
@@ -6998,7 +7279,7 @@ function acpTaskInlineFactory() {
             // a full render rebuilds every card in the list, and each rebuild costs
             // a style recalc and a layout pass for the window.
             card.renderSignature = null;
-            renderPage(state, undefined, undefined, { quiet: true });
+            scheduleQuietRender(state);
             return;
           }
         } else if (pageHead !== initialHead) {
@@ -7072,11 +7353,17 @@ function acpTaskInlineFactory() {
       (card.element.isConnected || (options.exact === true && state.resumeCandidateIds && state.resumeCandidateIds.has(childId))); }
     if (!owned()) return Promise.resolve();
     const request = { automatic: options.automatic === true || !options.force, exact: options.exact === true,
-      failureEpoch: state.snapshotFailureEpoch, acpEpoch: state.acpEpoch, storedOnly: !taskAcpOn(state.taskId) };
+      failureEpoch: state.snapshotFailureEpoch, hardFailureEpoch: state.snapshotHardFailureEpoch || 0,
+      acpEpoch: state.acpEpoch, storedOnly: !taskAcpOn(state.taskId) };
     function permitsRead(read) {
       if (read.acpEpoch !== state.acpEpoch || read.storedOnly !== !taskAcpOn(state.taskId)) return false;
       if (read.exact && (read.failureEpoch !== state.snapshotFailureEpoch || options.checkCurrent?.() !== true)) return false;
       if (!read.automatic) return true;
+      // A busy list says nothing against this exact same-chat read. Show its
+      // messages; actions stay gated on a fresh list.
+      if (!read.exact && card.data.savedFallback !== true &&
+          read.hardFailureEpoch === (state.snapshotHardFailureEpoch || 0) && busyDisplaySnapshot(state, read.storedOnly))
+        return true;
       return read.failureEpoch === state.snapshotFailureEpoch && card.data.savedFallback !== true &&
         (read.storedOnly ? freshSnapshot(state) : liveActivitySnapshot(state));
     }
@@ -7101,6 +7388,8 @@ function acpTaskInlineFactory() {
       return Promise.resolve();
     }
     var revision = detailRevision(card.data);
+    var summaryAtRead = followUpSummaryKey(card.data.followUps);
+    var readSequence = ++evidenceSequence;
     var preResumeRevision = resumeEvidenceRevision(card.data);
     var listResumeRevision = card.listResumeRevision;
     var expectedStoredOnly = !taskAcpOn(state.taskId);
@@ -7114,6 +7403,8 @@ function acpTaskInlineFactory() {
     var resumeUnconfirmedAtStart = card.resumeUnconfirmed === true;
     var compactReceipt = card.compactFeedback?.receipt ? card.compactFeedback : null;
     card.reading = true;
+    var followUpWanted = card.followUpRefreshWanted === true;
+    card.followUpRefreshWanted = false;
     card.readAllowedCandidate = options.exact === true;
     card.readExactInFlight = options.exact === true;
     card.detailStale = true;
@@ -7122,6 +7413,9 @@ function acpTaskInlineFactory() {
     card.readStatus.setAttribute("data-acp-read-state", "pending");
     card.readStatus.textContent = card.detail ? "Refreshing stored messages; showing the previous snapshot…" : "Loading exact stored messages…";
     function applyReadFailure(errorLike) {
+      // The next list retries a queue change that this read did not deliver.
+      if (card.followUpSummaryKey !== undefined && card.detail &&
+          card.detail.listSummaryAtRead !== card.followUpSummaryKey) card.followUpRefreshWanted = true;
       var busy = !!(errorLike && errorLike.code === "STORE_BUSY");
       var msg = errorLike && (errorLike.error || errorLike.message) ? String(errorLike.error || errorLike.message) : "host did not confirm";
       var hasPriorDetail = !!(card.detail && card.detail.childId === childId);
@@ -7144,9 +7438,10 @@ function acpTaskInlineFactory() {
       if (!owned() || !permitsRead(request)) return;
       // The verified stored messages must paint without waiting for the
       // timing metadata. The timing page is a separate background read.
-      return host.read(request.exact || resumeUnconfirmedAtStart
-        ? { conversationId: state.taskId, childId: childId, resumePreflight: true }
-        : { conversationId: state.taskId, childId: childId });
+      if (request.exact || resumeUnconfirmedAtStart)
+        return host.read({ conversationId: state.taskId, childId: childId, resumePreflight: true });
+      return sharedRead(host, { conversationId: state.taskId, childId: childId },
+        request.automatic ? JSON.stringify([revision, request.acpEpoch, request.storedOnly]) : null);
     }).then(function (result) {
       if (!owned() || !permitsRead(request)) return;
       if (result && typeof result.error === "string" && result.error !== "") {
@@ -7156,7 +7451,8 @@ function acpTaskInlineFactory() {
         applyReadFailure(result);
         return;
       }
-      if (renderDetail(state, card, result, options.preservePage)) {
+      if (renderDetail(state, card, result, options.preservePage, { listSummaryAtRead: summaryAtRead,
+        readSequence: result.acpReadSequence || readSequence })) {
         if (!result.storedOnly && !card.detail.followUps?.recoveryPending &&
             compactReceipt && card.compactFeedback === compactReceipt) {
           card.compactFeedback = null;
@@ -7210,11 +7506,6 @@ function acpTaskInlineFactory() {
           // list still rebuilds the card whose status moved, and leaves the
           // rest of the list alone.
           return load(state, false, { quiet: true });
-        // The read changed this card, so its own row is rebuilt below. Every
-        // other card is left alone: a rebuild replaces the whole row, and each
-        // one costs a style recalc and a layout pass for the window.
-        card.renderSignature = null;
-        renderPage(state, undefined, undefined, { quiet: true });
       }
     }, function (error) {
       if (!owned() || !permitsRead(request)) return;
@@ -7226,6 +7517,8 @@ function acpTaskInlineFactory() {
       card.readPromise = null;
       if (!owned()) return;
       card.refresh.disabled = false;
+      // A dropped result did not deliver the queue change, so ask again later.
+      if (followUpWanted && !permitsRead(request)) card.followUpRefreshWanted = true;
       if (!permitsRead(request) && card.readStatus.getAttribute("data-acp-read-state") === "pending") {
         card.readStatus.setAttribute("data-acp-read-state", "");
         card.readStatus.textContent = "Detail refresh is held until the session list refreshes.";
@@ -7236,7 +7529,7 @@ function acpTaskInlineFactory() {
       // what keeps an open card's periodic read from rebuilding the whole
       // session list several times a cycle.
       card.renderSignature = null;
-      renderPage(state, undefined, undefined, { quiet: true });
+      scheduleQuietRender(state);
       var again = card.readAgain;
       if (!again && !request.exact && (revision !== detailRevision(card.data) ||
           !state.resumeChecking && listResumeRevision !== card.listResumeRevision))
@@ -7249,8 +7542,15 @@ function acpTaskInlineFactory() {
           acpEpoch: state.acpEpoch, storedOnly: !taskAcpOn(state.taskId) };
       card.readAgain = null;
       if (again && permitsRead(again) &&
-          ((card.element.isConnected && card.element.open) || (again.exact && state.resumeCandidateIds.has(childId))))
+          ((card.element.isConnected && card.element.open) || (again.exact && state.resumeCandidateIds.has(childId)))) {
+        // A queued read gives its slot back first, so a card that keeps
+        // changing takes turns with the others.
+        if (options.queued && !again.exact) {
+          queueCardReads(state, [card], true, again.automatic);
+          return;
+        }
         return readChild(state, card, { preservePage: true, force: true, automatic: again.automatic, exact: again.exact });
+      }
     });
     return card.readPromise;
   }
@@ -7882,6 +8182,9 @@ function acpTaskInlineFactory() {
     card.element.addEventListener("toggle", function (event) {
       if (event.target !== card.element) return;
       updateActivityToolbar(state);
+      // A collapsed card keeps its data, not its rendered message bodies.
+      if (!card.element.open && card.messages) card.messages.replaceChildren();
+      else if (card.element.open && card.detail && card.messages) renderMessages(state, card);
       if (card.element.open) {
         // The body is built the first time the reader opens the card, and
         // kept from then on.
@@ -10719,6 +11022,8 @@ function acpTaskInlineFactory() {
         // A read that starts now already covers a change deferred while hidden.
         if (!card.reading) card.detailDeferredWhileHidden = false;
         cardsToRead.push(card);
+      } else if (refreshOpenCards && card.followUpRefreshWanted && !card.sending && !card.reading) {
+        cardsToRead.push(card);
       }
     }
     var visibleGroups = [];
@@ -10736,7 +11041,7 @@ function acpTaskInlineFactory() {
         if (!kept.has(element)) parent.removeChild(element);
       });
     });
-    cardsToRead.forEach(function (card) { readChild(state, card, { preservePage: true, force: forceDetails }); });
+    queueCardReads(state, cardsToRead, forceDetails);
     // The placements map holds the card elements this render placed. The
     // render is over, so the map releases them: a closure that outlives the
     // render would otherwise keep this whole generation of cards alive.
@@ -11474,7 +11779,10 @@ function acpTaskInlineFactory() {
     state.snapshotError = String(detail || "host did not confirm").slice(0, 512);
     state.snapshotBusy = code === "STORE_BUSY" || (!code && /(?:^|:\s*)Journal lock wait expired[.!]?$/i.test(state.snapshotError));
     if (state.snapshotBusy) restoreActivityList(state);
-    else recentLists.delete(state.taskId);
+    else {
+      recentLists.delete(state.taskId);
+      state.snapshotHardFailureEpoch = (state.snapshotHardFailureEpoch || 0) + 1;
+    }
     state.snapshotRestored = false;
     state.snapshotFailures = Math.min((state.snapshotFailures || 0) + 1, 6);
     // A queued poll can miss the short journal deadline during a send.
@@ -11972,14 +12280,15 @@ function acpTaskInlineFactory() {
   // open card needs. The list summary need not differ, so read it explicitly.
   function readDeferredCards(state) {
     if (!active(state) || !isSurfaceVisible(state.root)) return;
+    var deferred = [];
     state.cards.forEach(function (card) {
       if (!card.detailDeferredWhileHidden) return;
       // Without a live list the read would be refused, so keep it for the next one.
       if (card.element.open && !liveActivityCard(state, card)) return;
       card.detailDeferredWhileHidden = false;
-      if (card.element.open)
-        readChild(state, card, { preservePage: true, force: true, automatic: true });
+      if (card.element.open) deferred.push(card);
     });
+    queueCardReads(state, deferred, true, true);
   }
   function syncSurfaceVisibility(state, fromDocumentVisibility) {
     if (!active(state)) return;
@@ -12109,7 +12418,9 @@ function acpTaskInlineFactory() {
     var preferenceKey = (inWorkbench ? "workbench:" : "inline:") + taskId;
     var old = mounts.get(root);
     if (old && old.taskId === taskId && old.preferenceKey === preferenceKey && old.alive) {
-      var previewChanged = old.openPreview !== openPreview;
+      // The parent passes a new closure on every render; only gaining or losing
+      // the capability changes what is drawn. Clicks read state.openPreview.
+      var previewChanged = Boolean(old.openPreview) !== Boolean(openPreview);
       old.openPreview = openPreview;
       var turnChanged = syncTurn(old, entries);
       if (turnChanged || previewChanged || !old.hasSnapshot) renderPage(old);
@@ -12145,6 +12456,7 @@ function acpTaskInlineFactory() {
         recentLists.delete(taskId);
         state.snapshotRestored = false;
         state.acpEpoch++;
+        sharedReads.clear();
         state.resumeGeneration++;
         state.resumeScopeGeneration = (state.resumeScopeGeneration || 0) + 1;
         state.resumeCheckComplete = false;
@@ -12161,6 +12473,7 @@ function acpTaskInlineFactory() {
           loadTurnHistory(state);
         }
         if (state.loading) state.reloadAfterLoad = true;
+        var epochReads = [];
         for (var card of state.cards.values()) {
           // The ACP epoch changed, so the walks this card started describe a
           // generation that no longer exists.
@@ -12170,9 +12483,10 @@ function acpTaskInlineFactory() {
             card.readStatus.textContent = "Saved conversation · live status not verified yet";
           if (card.element.open) {
             card.detailStale = true; card.loadedRevision = null;
-            if (!enabled || liveActivitySnapshot(state)) readChild(state, card, { preservePage: true, force: true, automatic: enabled });
+            if (!enabled || liveActivitySnapshot(state)) epochReads.push(card);
           } else refreshChildActions(state, card);
         }
+        queueCardReads(state, epochReads, true, enabled);
         renderPage(state);
         load(state);
       } else if (active(state) && enabled) {
@@ -12211,7 +12525,7 @@ function acpTaskInlineFactory() {
         if (detail && detail.childId) {
           var specificCard = state.cards.get(detail.childId);
           if (specificCard && specificCard.element.open && liveActivityCard(state, specificCard)) {
-            readChild(state, specificCard, { preservePage: true, force: true, automatic: true });
+            queueCardReads(state, [specificCard], true, true);
           }
         }
       }
@@ -12255,7 +12569,19 @@ function acpTaskInlineFactory() {
         state.hiddenRenderPending = true;
         return;
       }
-      for (var card of state.cards.values()) refreshChildActions(state, card);
+      // Typing and picker redraws fire this often. Closed cards show no
+      // actions and recompute them when opened, and one pass per frame is enough.
+      var refreshOpen = function () {
+        state.draftRefreshQueued = false;
+        if (!active(state)) return;
+        for (var card of state.cards.values()) {
+          if (card.element.open !== false) refreshChildActions(state, card);
+        }
+      };
+      if (typeof requestAnimationFrame !== "function") return refreshOpen();
+      if (state.draftRefreshQueued) return;
+      state.draftRefreshQueued = true;
+      requestAnimationFrame(refreshOpen);
     };
     state.onTurnChange = function (event) {
       if (active(state) && event.detail && event.detail.taskId === taskId) {

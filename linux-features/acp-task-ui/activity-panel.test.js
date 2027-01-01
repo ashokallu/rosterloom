@@ -266,6 +266,9 @@ function fixture(options = {}) {
     CustomEvent: class { constructor(type, options) { this.type = type; this.detail = options?.detail; } },
     MutationObserver: class { observe() {} disconnect() {} },
   };
+  if (options.animationFrames) {
+    context.requestAnimationFrame = (callback) => options.animationFrames.push(callback);
+  }
   const factory = vm.runInNewContext("(" + acpTaskInlineFactory.toString() + ")()", context);
   currentDocument = document;
   const mount = new Element("div");
@@ -5078,13 +5081,11 @@ test("the follow-up refresh key includes pending and busy recovery state", () =>
   // The factory source is the code the app runs, so the key is asserted on it
   // rather than on a file that only happens to hold it.
   const source = acpTaskInlineFactory.toString();
-  const keyLine = source.split("\n").find((line) => line.includes("card.data.followUps.recent"));
-  assert.ok(keyLine, "the follow-up summary key line exists");
-  assert.ok(source.includes("card.data.followUps.journalError"), "the key carries the recovery error");
-  assert.ok(source.includes("card.data.followUps.recoveryPending"), "the key carries the pending flag");
-  // The new fields are appended to the same summary array, not a parallel key.
-  assert.match(source, /followUpSummary = card\.data[\s\S]*?card\.data\.followUps\.recent,[\s\S]*?journalError[\s\S]*?recoveryPending/,
+  const helper = source.match(/function followUpSummaryKey\(summary\) \{[\s\S]*?\n  \}/);
+  assert.ok(helper, "the follow-up summary key helper exists");
+  assert.match(helper[0], /summary\.recent,[\s\S]*?journalError[\s\S]*?recoveryPending/,
     "pending and busy participate in the refresh key");
+  assert.match(source, /followUpSummary = followUpSummaryKey\(card\.data && card\.data\.followUps\)/);
 });
 
 test("Group by status uses authoritative status buckets alongside Role and Agent and keeps structured filter summary", async () => {
@@ -10490,4 +10491,388 @@ test("a saved card stops saying ACP is off once ACP is on, even when the live li
   assert.match(card.textContent, /live status not verified yet/, "the card does not claim a verified live state");
   assert.deepEqual(reads, [], "no exact read starts before a live list confirms the session");
   assert.equal(resumeButton(card).disabled, true, "a saved copy cannot authorize resume");
+});
+
+// A poll-driven (automatic) detail read is held while the next list fails.
+async function automaticReadAcrossListFailure(failure) {
+  let detail;
+  const f = fixture({ childCount: 1, messageCount: 2, detailData: (value) => (detail = value) });
+  const card = await openActivityCard(f);
+  const read = f.bridge.read.bind(f.bridge);
+  let release;
+  const held = new Promise((resolve) => { release = resolve; });
+  let detailReads = 0;
+  f.bridge.read = async (params) => {
+    if (params.historyView === undefined) { detailReads++; await held; }
+    return read(params);
+  };
+  // Idle surfaces poll every fourth tick.
+  const poll = async () => { for (let i = 0; i < 4 && true; i++) { f.advanceClock(3000); f.fireTimer(); await flush(); } };
+  detail.messages.push({ messageId: "late", actor: "agent", text: "late reply",
+    createdAt: new Date(Date.UTC(2026, 0, 1, 0, 1, 0)).toISOString() });
+  detail.totalMessages = f.children[0].totalMessages = 3;
+  await poll();
+  assert.equal(detailReads, 1, "the list change started one automatic read");
+  f.bridge.list = async () => failure;
+  await poll();
+  release();
+  await flush(40);
+  return card;
+}
+
+test("a busy list during a detail read does not discard the owned same-chat messages", async () => {
+  const card = await automaticReadAcrossListFailure({ code: "STORE_BUSY", error: "Journal lock wait expired" });
+  assert.ok(card.textContent.includes("late reply"), "the verified messages paint");
+});
+
+test("a non-busy list failure still holds an in-flight automatic detail read", async () => {
+  const card = await automaticReadAcrossListFailure({ error: "parent binding could not be verified" });
+  assert.equal(card.textContent.includes("late reply"), false, "unverified evidence is not painted");
+});
+
+test("a new preview callback on a parent redraw does not rebuild session rows", async () => {
+  const f = fixture({ childCount: 3 });
+  await flush();
+  const mount = f.createElement("div");
+  f.body.appendChild(mount);
+  const release = f.factory.mount(mount, TASK, [], () => {});
+  await flush();
+  const summaries = () => sessionCards(mount).map((card) => card.children[0].children[0]);
+  const before = summaries();
+  assert.equal(before.length, 3);
+  f.factory.mount(mount, TASK, [], () => {});
+  assert.deepEqual(summaries().map((node, index) => node === before[index]), [true, true, true]);
+  release();
+  mount.remove();
+});
+
+test("two placements of one chat share an identical detail read in flight", async () => {
+  const f = fixture({ childCount: 1, mountWorkbench: true });
+  await flush();
+  const read = f.bridge.read.bind(f.bridge);
+  let detailReads = 0, release;
+  const held = new Promise((resolve) => { release = resolve; });
+  f.bridge.read = async (params) => {
+    if (params.historyView === undefined) { detailReads++; await held; }
+    return read(params);
+  };
+  for (const mount of [f.mount, f.workbenchMount]) {
+    const card = sessionCards(mount)[0];
+    assert.ok(card, "each placement renders the session");
+    card.open = true;
+    card.fire("toggle");
+  }
+  await flush();
+  assert.equal(detailReads, 1);
+  release();
+  await flush(40);
+});
+
+test("the send dialog replaces its queued notice once the message's own call activity moves on", async () => {
+  let detail;
+  const f = followUpFixture({
+    details: { "child-follow": (detail = { ...followUpDetail, activity: [] }) },
+    sendGrantedFollowUp: async () => {
+      detail.activity = [{ messageId: "queued-m1", actor: "user", method: "session/prompt",
+        stage: "local-write-complete", at: "2026-01-01T10:00:05Z" }];
+      return { childId: "child-follow", messageId: "queued-m1", queued: true, delivery: "queued" };
+    },
+  });
+  await openBoundPanelWithMessage(f, "please continue");
+  panelSubmit(f).fire("click");
+  await flush(60);
+  const text = f.body.textContent;
+  assert.match(text, /delivered to local transport for child task: child-follow/);
+  assert.equal(text.includes("Follow-up queued to child task"), false);
+});
+
+// Three chats in one window, each with its own panel and four expanded cards.
+async function threeChatPanels(onTiming) {
+  const f = fixture({ childCount: 1 });
+  await flush();
+  const detailReads = [];
+  f.bridge.list = async ({ conversationId }) => ({ storedOnly: false, children: [1, 2, 3, 4].map((index) =>
+    ({ ...childRecord(index, TURN), parentTaskId: conversationId, childId: conversationId + "-" + index })) });
+  f.bridge.read = async (params) => {
+    if (params.historyView === "timing") return onTiming(params);
+    detailReads.push(params.childId);
+    return { child: { childId: params.childId, parentTaskId: params.conversationId, agentKind: "mcode",
+      targetMode: "isolated-worktree", status: "running", label: "Session", messages: [], totalMessages: 0,
+      historyTruncated: false, activity: [], accessMode: "trusted-full-host" } };
+  };
+  const panels = ["task-chat-a", "task-chat-b", "task-chat-c"].map((chat) => {
+    const mount = f.createElement("div");
+    f.body.appendChild(mount);
+    return { chat, mount, release: f.factory.mount(mount, chat, [], undefined) };
+  });
+  await flush();
+  return { f, panels, detailReads, dispose: () => panels.forEach((panel) => { panel.release(); panel.mount.remove(); }) };
+}
+
+test("background timing reads share one bound across chats, take turns, and drop collapsed or failed walks", async () => {
+  const started = [], pending = [];
+  let active = 0, peak = 0;
+  const panels = await threeChatPanels((params) => {
+    started.push(params.childId);
+    peak = Math.max(peak, ++active);
+    return new Promise((resolve, reject) => pending.push({
+      resolve: () => { active--; resolve({ history: { entries: [], nextBeforeSeq: null, head: null } }); },
+      reject: () => { active--; reject(new Error("timing failed")); },
+    }));
+  });
+  const cards = panels.panels.flatMap((panel) => sessionCards(panel.mount));
+  assert.equal(cards.length, 12);
+  for (const card of cards) { card.open = true; card.fire("toggle"); }
+  await flush(60);
+  assert.equal(panels.detailReads.length, 12, "messages are not held behind timing");
+  assert.equal(started.length, 2);
+  // A queued card that is collapsed never reaches the host.
+  const collapsed = cards[cards.length - 1];
+  collapsed.open = false;
+  collapsed.fire("toggle");
+  let failed = false;
+  while (pending.length) {
+    const next = pending.shift();
+    if (failed) next.resolve(); else { failed = true; next.reject(); }
+    await flush(5);
+  }
+  assert.equal(peak, 2);
+  assert.equal(started.length, 11, "a failed read frees its place and every open card still runs");
+  assert.equal(started.includes("task-chat-c-4"), false);
+  // Chats take turns: the last chat does not wait for the first two to finish.
+  assert.ok(started.slice(0, 6).some((id) => id.startsWith("task-chat-c-")), started.slice(0, 6).join());
+  panels.dispose();
+});
+
+test("card reads that finish together are drawn once per frame", async () => {
+  const animationFrames = [];
+  const f = fixture({ childCount: 4, messageCount: 2, animationFrames });
+  await flush();
+  animationFrames.splice(0).forEach((callback) => callback());
+  const releases = [];
+  const read = f.bridge.read.bind(f.bridge);
+  f.bridge.read = (params) => params.historyView === "timing" ? new Promise(() => {}) :
+    new Promise((resolve) => releases.push(() => resolve(read(params))));
+  for (const card of sessionCards(f.mount)) { card.open = true; card.fire("toggle"); }
+  await flush();
+  animationFrames.length = 0;
+  assert.equal(releases.length, 4);
+  releases.forEach((release) => release());
+  await flush();
+  assert.equal(animationFrames.length, 1, "four completions queue one redraw");
+  animationFrames.splice(0).forEach((callback) => callback());
+  await flush();
+  assert.equal(animationFrames.length, 0);
+});
+
+for (const [name, entry, expected] of [
+  ["an answered follow-up that failed later", { stage: "failed-after-response" }, /Agent response observed .*a later operation failed/],
+  ["a follow-up interrupted before launch", { stage: "failed-unconfirmed", prelaunchInterrupted: true }, /not sent to child task: child-follow/],
+  ["an unproven failure", { stage: "failed-unconfirmed" }, /delivery uncertain for child task: child-follow/],
+]) test("the send dialog reports " + name, async () => {
+  let detail;
+  const f = followUpFixture({
+    details: { "child-follow": (detail = { ...followUpDetail, activity: [] }) },
+    sendGrantedFollowUp: async () => {
+      detail.activity = [{ messageId: "queued-m1", actor: "user", method: "session/prompt",
+        at: "2026-01-01T10:00:05Z", ...entry }];
+      return { childId: "child-follow", messageId: "queued-m1", queued: true, delivery: "queued" };
+    },
+  });
+  await openBoundPanelWithMessage(f, "please continue");
+  panelSubmit(f).fire("click");
+  await flush(60);
+  assert.match(f.body.textContent, expected);
+  assert.equal(f.body.textContent.includes("delivery uncertain for child task"), name === "an unproven failure");
+});
+
+const messageList = (card) => find(card, (node) => node.hasAttribute("data-acp-session-messages"));
+
+test("a message row keeps the observed response apart from the later failure and names an unsent prompt", async () => {
+  const activity = (child, entry) => [{ messageId: "m-0", actor: "codex", method: "session/prompt",
+    at: "2026-01-01T00:00:09Z", ...entry }];
+  for (const [entry, expected] of [[{ stage: "failed-after-response" }, /Response observed; later operation failed/],
+    [{ stage: "failed-unconfirmed", prelaunchInterrupted: true }, /interrupted before|not sent|not dispatched/i]]) {
+    const f = fixture({ childCount: 1, messageCount: 1, detailData: (detail) => {
+      detail.activity = activity(detail, { ...entry, messageId: detail.messages[0].messageId });
+      return detail;
+    } });
+    const card = await openActivityCard(f);
+    const delivery = find(card, (node) => node.hasAttribute("data-acp-message-delivery"));
+    assert.ok(delivery, "the message row shows its delivery");
+    assert.match(delivery.textContent, expected);
+    assert.doesNotMatch(delivery.textContent, /uncertain|unconfirmed/i);
+  }
+});
+
+const queueSummary = (queueLength) => ({ schema: 1, queueLength, draining: false, state: "queued", recent: queueLength });
+
+test("queue changes on many cards at once share the bounded detail reads and every card still catches up", async () => {
+  const f = fixture({ childCount: 12, messageCount: 2 });
+  await flush();
+  const cards = sessionCards(f.mount);
+  assert.equal(cards.length, 12);
+  for (const card of cards) { card.open = true; card.fire("toggle"); await flush(40); }
+  // Half of them are collapsed again: their queue evidence is refreshed too.
+  cards.slice(6).forEach((card) => { card.open = false; card.fire("toggle"); });
+  await flush(40);
+  const read = f.bridge.read.bind(f.bridge), started = [], releases = [];
+  let active = 0, peak = 0;
+  f.bridge.read = async (params) => {
+    if (params.historyView !== undefined) return read(params);
+    started.push(params.childId);
+    peak = Math.max(peak, ++active);
+    await new Promise((resolve) => releases.push(resolve));
+    active--;
+    return read(params);
+  };
+  f.children.forEach((child) => { child.followUps = queueSummary(1); });
+  for (let tick = 0; tick < 4; tick++) { f.advanceClock(3000); f.fireTimer(); await flush(); }
+  assert.ok(started.length > 0, "the queue change starts reads");
+  assert.ok(peak <= 4, `peak ${peak}`);
+  for (let turn = 0; turn < 60 && (releases.length || active); turn++) { releases.shift()?.(); await flush(10); }
+  assert.ok(peak <= 4, `peak ${peak}`);
+  assert.equal(new Set(started).size, 12, "no card lost its refresh");
+});
+
+test("a card collapsed during a read keeps new evidence without message nodes until it opens again", async () => {
+  let detail;
+  const f = fixture({ childCount: 1, messageCount: 2, detailData: (value) => (detail = value) });
+  const card = await openActivityCard(f);
+  assert.ok(messageList(card).children.length > 0);
+  const read = f.bridge.read.bind(f.bridge);
+  let release;
+  const held = new Promise((resolve) => { release = resolve; });
+  f.bridge.read = async (params) => { if (params.historyView === undefined) await held; return read(params); };
+  const poll = async () => { for (let tick = 0; tick < 4; tick++) { f.advanceClock(3000); f.fireTimer(); await flush(); } };
+  const say = (id) => {
+    detail.messages.push({ messageId: id, actor: "agent", text: id + " text", createdAt: new Date(Date.UTC(2026, 0, 1, 0, 2, detail.messages.length)).toISOString() });
+    detail.totalMessages = f.children[0].totalMessages = detail.messages.length;
+  };
+  say("during-read");
+  await poll();
+  card.open = false;
+  card.fire("toggle");
+  assert.equal(messageList(card).children.length, 0);
+  release();
+  await flush(40);
+  assert.equal(messageList(card).children.length, 0, "a late read rebuilt the collapsed conversation");
+  say("after-collapse");
+  f.children[0].followUps = queueSummary(1);
+  await poll();
+  await flush(40);
+  assert.equal(messageList(card).children.length, 0, "a queue change rebuilt the collapsed conversation");
+  card.open = true;
+  card.fire("toggle");
+  assert.match(messageList(card).textContent, /after-collapse text/, "opening shows the evidence kept while closed");
+});
+
+test("a queue that drains while the card is read moves the message row and the banner together", async () => {
+  const at = new Date(Date.UTC(2026, 0, 1, 0, 1)).toISOString();
+  const f = fixture({ childCount: 1, messageCount: 1, detailData: (detail) => ({ ...detail, activity: [],
+    followUps: { ...queueSummary(1), items: [{ messageId: detail.messages[0].messageId, state: "queued",
+      delivery: "queued", queuedAt: at, text: "please continue", textComplete: true }] } }) });
+  f.children[0].followUps = queueSummary(1);
+  await flush();
+  const read = f.bridge.read.bind(f.bridge), releases = [];
+  f.bridge.read = async (params) => {
+    if (params.historyView === undefined) await new Promise((resolve) => releases.push(resolve));
+    return read(params);
+  };
+  const card = await openActivityCard(f);
+  assert.equal(releases.length, 1);
+  f.children[0].followUps = { ...queueSummary(0), state: "sent", recent: 1 };
+  for (let tick = 0; tick < 4; tick++) { f.advanceClock(3000); f.fireTimer(); await flush(); }
+  releases.shift()();
+  await flush(40);
+  // Any catch-up read is still held, so this is what the first read drew.
+  const delivery = find(card, (node) => node.hasAttribute("data-acp-message-delivery"));
+  assert.match(card.textContent, /Left the send queue; checking delivery/);
+  assert.doesNotMatch(delivery.textContent, /^Queued/);
+  releases.splice(0).forEach((release) => release());
+});
+
+for (const [name, row, expected] of [
+  ["a message that left the queue unsent", { state: "interrupted-not-dispatched", delivery: "not-dispatched" }, /not sent to child task: child-follow/],
+  ["a message removed before dispatch", { state: "failed", delivery: "not-dispatched" }, /not sent to child task: child-follow/],
+  ["an interrupted message of unknown delivery", { state: "interrupted-uncertain", delivery: "uncertain" }, /delivery uncertain for child task: child-follow/],
+  ["a steered message", { state: "delivered", delivery: "delivered" }, /provider receipt unconfirmed/],
+  ["a message still waiting", { state: "queued", delivery: "queued" }, /Follow-up queued to child task/],
+]) test("the send dialog reads the queue row without a call stage for " + name, async () => {
+  let detail, followUps;
+  const f = followUpFixture({
+    details: { "child-follow": (detail = { ...followUpDetail, activity: [] }) },
+    sendGrantedFollowUp: async () => {
+      detail.activity = [{ messageId: "queued-m1", actor: "user", method: "session/prompt", stage: "recorded",
+        at: "2026-01-01T10:00:05Z" }];
+      followUps = { schema: 1, queueLength: 0, recent: [{ messageId: "queued-m1", ...row }] };
+      return { childId: "child-follow", messageId: "queued-m1", queued: true, delivery: "queued" };
+    },
+  });
+  // The host returns the queue beside the child, not inside it.
+  const read = f.bridge.read.bind(f.bridge);
+  f.bridge.read = async (params) => ({ ...await read(params), followUps });
+  await openBoundPanelWithMessage(f, "please continue");
+  panelSubmit(f).fire("click");
+  await flush(60);
+  assert.match(f.body.textContent, expected);
+});
+
+test("unanswered card reads never keep other cards from refreshing, even after they are asked for again", async (t) => {
+  const leases = [], real = globalThis.setTimeout;
+  globalThis.setTimeout = (run, ms, ...rest) => ms === 30000 ? (leases.push(run), { unref() {} }) : real(run, ms, ...rest);
+  t.after(() => { globalThis.setTimeout = real; });
+  const f = fixture({ childCount: 8, messageCount: 1 });
+  await flush();
+  const cards = sessionCards(f.mount);
+  for (const card of cards) { card.open = true; card.fire("toggle"); await flush(40); }
+  const read = f.bridge.read.bind(f.bridge), started = [];
+  f.bridge.read = async (params) => {
+    if (params.historyView !== undefined) return read(params);
+    started.push(params.childId);
+    return started.length <= 4 ? new Promise(() => {}) : read(params);
+  };
+  let length = 0;
+  const change = async () => {
+    length += 1;
+    f.children.forEach((child) => { child.followUps = queueSummary(length); });
+    for (let tick = 0; tick < 4; tick++) { f.advanceClock(3000); f.fireTimer(); await flush(20); }
+  };
+  await change();
+  assert.equal(started.length, 4, "four unanswered reads fill the slots");
+  const hung = new Set(started);
+  leases.splice(0).forEach((run) => run());
+  await flush(60);
+  assert.equal(new Set(started).size, 8, "expired slots let the other cards read");
+  started.length = 4;
+  await change();
+  await flush(60);
+  assert.deepEqual(new Set(started.slice(4).filter((id) => !hung.has(id))).size, 4,
+    "the unanswered cards do not take the slots a second time");
+});
+
+test("a card that changes during its read gives its slot back before reading again", async () => {
+  const f = fixture({ childCount: 6, messageCount: 1 });
+  await flush();
+  const cards = sessionCards(f.mount);
+  for (const card of cards) { card.open = true; card.fire("toggle"); await flush(40); }
+  const read = f.bridge.read.bind(f.bridge), started = [], releases = [];
+  f.bridge.read = async (params) => {
+    if (params.historyView !== undefined) return read(params);
+    started.push(params.childId);
+    await new Promise((resolve) => releases.push(resolve));
+    return read(params);
+  };
+  const change = async (length) => {
+    f.children.forEach((child) => { child.followUps = queueSummary(length); child.totalMessages += 1; });
+    for (let tick = 0; tick < 4; tick++) { f.advanceClock(3000); f.fireTimer(); await flush(20); }
+  };
+  await change(1);
+  assert.equal(started.length, 4);
+  // The same four cards change again while they are being read.
+  await change(2);
+  releases.splice(0).forEach((release) => release());
+  await flush(60);
+  assert.equal(new Set(started).size, 6, "the waiting cards are read before any card is read twice");
+  for (let turn = 0; turn < 40 && releases.length; turn++) { releases.shift()(); await flush(10); }
 });

@@ -6,7 +6,8 @@
         "skysight",
         "mcp"
       ],
-      "cwd": "."
+      "cwd": ".",
+      "env_vars": ["CODEX_SKYSIGHT_RUNTIME_DIR"]
     }
   }
 }

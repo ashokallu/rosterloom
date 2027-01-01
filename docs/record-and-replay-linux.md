@@ -4,6 +4,8 @@ The optional [Record & Replay feature](../linux-features/record-and-replay/READM
 depends on [Chronicle / Skysight](linux-chronicle-skysight.md). The feature can
 collect a local recording bundle, prepare a draft skill prompt, import a
 compatible skill and check the tools it requires for replay.
+Skysight shares a private runtime directory at `/tmp/codex-skysight-<uid>`
+across launches. See [runtime locations](linux-chronicle-skysight.md#runtime-locations).
 
 Before recording, choose only the applications and information you want to
 capture. Review and redact recordings before sharing them. Imported skills
