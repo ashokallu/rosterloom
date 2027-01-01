@@ -67,6 +67,18 @@ class Element {
     child.parentNode = this; child.isConnected = true;
     this.children.push(child); return child;
   }
+  // Markup equality, as in a browser: properties that do not reflect are ignored.
+  isEqualNode(other) {
+    const same = (a, b) => {
+      if (!(a instanceof Element) || !(b instanceof Element)) return !(a instanceof Element) &&
+        !(b instanceof Element) && a?.textContent === b?.textContent;
+      const shape = (n) => JSON.stringify([n.tagName, n._text, n.title || "", n.type || "", n.className || "",
+        !!n.disabled, !!n.hidden, Object.entries(n.attributes).map(([k, v]) => [k, String(v)]).sort(), n.style]);
+      return shape(a) === shape(b) && a.children.length === b.children.length &&
+        a.children.every((child, index) => same(child, b.children[index]));
+    };
+    return same(this, other);
+  }
   append(...children) { children.forEach((child) => this.appendChild(child)); }
   insertBefore(child, before) {
     child.remove?.();
@@ -1852,19 +1864,31 @@ test("Resumed this turn narrows strictly, composes additively, stays mutually ex
   currentTurnBtn.fire("click");
   await flush(5);
   assert.ok(summaryTexts(f).includes("Current chat turn or Resumed this turn"));
-  const unionIds = new Set(visibleCardIds(f));
-  if (!olderPageBtn.disabled) {
-    olderPageBtn.fire("click");
-    await flush(5);
-    for (const id of visibleCardIds(f)) unionIds.add(id);
-    find(f.mount, (node) => node.tagName === "button" && /^Newer sessions\b/.test(node.title || "")).fire("click");
-    await flush(5);
-  }
-  assert.ok(unionIds.has("child-01") && unionIds.has("child-21"));
+  const everyPage = async () => {
+    const ids = new Set(visibleCardIds(f));
+    if (!olderPageBtn.disabled) {
+      olderPageBtn.fire("click");
+      await flush(5);
+      for (const id of visibleCardIds(f)) ids.add(id);
+      find(f.mount, (node) => node.tagName === "button" && /^Newer sessions\b/.test(node.title || "")).fire("click");
+      await flush(5);
+    }
+    return ids;
+  };
+  const openIds = await everyPage();
+  assert.ok(openIds.has("child-01") && openIds.has("child-21"));
+  assert.equal(openIds.has("child-18"), false, "a turn scope does not reveal closed sessions by itself");
   // Current chat turn lists every session with an event of its own in the turn,
-  // so child-18 (failed in it, never resumed in it) joins the union even though
-  // Resumed this turn alone excludes it.
-  assert.equal(unionIds.has("child-18"), true);
+  // so child-18 (failed in it, never resumed in it) joins the union once closed
+  // sessions are shown, even though Resumed this turn alone excludes it.
+  const closedBtn = find(f.mount, (node) => node.tagName === "button" && /^Show closed \/ unavailable/.test(node.textContent || ""));
+  closedBtn.fire("click");
+  await flush(5);
+  const allIds = await everyPage();
+  for (const id of openIds) assert.ok(allIds.has(id), "showing closed sessions removes none");
+  assert.equal(allIds.has("child-18"), true);
+  closedBtn.fire("click");
+  await flush(5);
   currentTurnBtn.fire("click");
   await flush(5);
 
@@ -2120,14 +2144,14 @@ test("v2 journal, owner turn validation, and real prompt-free owner-panel and AC
   await flush(10);
   const showClosedBtn = find(mount, (node) => node.tagName === "button" && /^Show closed \/ unavailable \(1\)$/.test(node.textContent || ""));
   assert.ok(showClosedBtn, "cancelled current-turn resume counts toward Show closed / unavailable");
-  // Choosing Current chat turn already reveals closed sessions, so the count
-  // button is not pressed again; pressing it would hide them.
-  assert.equal(showClosedBtn.getAttribute("aria-pressed"), "true", "the turn scope already shows closed sessions");
+  // A turn scope never reveals closed sessions by itself.
+  const shownIds = () => findAll(mount, (node) => node.getAttribute("data-acp-session-card") !== null)
+    .map((n) => n.getAttribute("data-acp-session-card"));
+  assert.equal(showClosedBtn.getAttribute("aria-pressed"), "false");
+  assert.deepEqual(shownIds(), []);
+  showClosedBtn.fire("click");
   await flush(10);
-  assert.deepEqual(
-    findAll(mount, (node) => node.getAttribute("data-acp-session-card") !== null).map((n) => n.getAttribute("data-acp-session-card")),
-    [childC],
-  );
+  assert.deepEqual(shownIds(), [childC]);
 });
 
 test("a withdrawn isolated checkout blocks resume and names the checkout before cleanup guidance", async () => {

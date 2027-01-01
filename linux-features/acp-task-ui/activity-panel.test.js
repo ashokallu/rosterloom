@@ -62,6 +62,18 @@ class Element {
     child.parentNode = this; child.isConnected = true;
     this.children.push(child); return child;
   }
+  // Markup equality, as in a browser: properties that do not reflect are ignored.
+  isEqualNode(other) {
+    const same = (a, b) => {
+      if (!(a instanceof Element) || !(b instanceof Element)) return !(a instanceof Element) &&
+        !(b instanceof Element) && a?.textContent === b?.textContent;
+      const shape = (n) => JSON.stringify([n.tagName, n._text, n.title || "", n.type || "", n.className || "",
+        !!n.disabled, !!n.hidden, Object.entries(n.attributes).map(([k, v]) => [k, String(v)]).sort(), n.style]);
+      return shape(a) === shape(b) && a.children.length === b.children.length &&
+        a.children.every((child, index) => same(child, b.children[index]));
+    };
+    return same(this, other);
+  }
   append(...children) { children.forEach((child) => this.appendChild(child)); }
   insertBefore(child, before) {
     child.remove?.();
@@ -646,8 +658,10 @@ test("two expanded sessions keep metrics visible and retain independent details"
 });
 
 test("Activity remounts share a busy retry and retain only the same chat's last verified list", async () => {
+  // The Workbench opens on Last 24 hours, which an unknown time never matches.
+  const createdAt = new Date(Date.now() - 60000).toISOString();
   const f = fixture({ childCount: 167, manualClock: true, childData: (index, record) => ({
-    ...record, activityObservedAt: new Date().toISOString(), activityState: index === 0 ? "working" : "idle"
+    ...record, createdAt, activityObservedAt: new Date().toISOString(), activityState: index === 0 ? "working" : "idle"
   }) });
   await flush();
   const total = root => find(root, n => n.getAttribute("data-acp-overview-count") === "total")?.textContent;
@@ -3101,12 +3115,15 @@ test("a working activity-panel follow-up keeps queue and steering distinct", asy
 });
 
 test("activity-panel interrupt keeps the draft when ACP is toggled off", async () => {
-  const f = fixture({ childCount: 1, storedOnly: true,
+  const f = fixture({ childCount: 1,
     childData: (_index, record) => ({ ...record, activityState: "working" }),
     detailData: (detail) => ({ ...detail, activityState: "working" }) });
-  const read = f.bridge.read;
+  const list = f.bridge.list, read = f.bridge.read;
+  f.bridge.list = async function (payload) {
+    return { ...await list.call(this, payload), storedOnly: !f.bridge.acpEnabled };
+  };
   f.bridge.read = async function (payload) {
-    return { ...await read.call(this, payload), storedOnly: true,
+    return { ...await read.call(this, payload), storedOnly: !f.bridge.acpEnabled,
       liveInterruptControl: { interrupt: true, interrupting: false, messageId: "active-prompt" } };
   };
   let request;
@@ -3115,10 +3132,16 @@ test("activity-panel interrupt keeps the draft when ACP is toggled off", async (
     request = payload;
     return new Promise(resolve => { finish = resolve; });
   };
-  f.bridge.acpEnabled = false;
   const card = await openActivityCard(f);
   const draft = cardDraft(card);
   draft.value = "keep this draft";
+  switchAcp(f, false); await flush(40);
+  // A saved copy cannot vouch for an open session, so it needs explicit
+  // closed visibility. The card comes back with its draft and a fresh read.
+  assert.equal(sessionCards(f.mount).length, 0, "a saved session leaves the open scope");
+  find(f.mount, (n) => n.tagName === "button" && /^Show closed \/ unavailable/.test(n.textContent)).fire("click");
+  await flush(40);
+  assert.ok(sessionCards(f.mount)[0] === card, "the same card returns");
   const button = find(card, node => node.getAttribute("data-acp-action-interrupt") !== null);
   assert.equal(button.disabled, false);
   assert.equal(draft.disabled, true);
@@ -3128,6 +3151,9 @@ test("activity-panel interrupt keeps the draft when ACP is toggled off", async (
   finish({ childId: request.childId, interrupted: true, sessionRetained: true });
   await flush(25);
   assert.equal(draft.value, "keep this draft");
+  switchAcp(f, true); await flush(40);
+  assert.ok(sessionCards(f.mount)[0] === card);
+  assert.equal(cardDraft(card).value, "keep this draft", "the draft survives ACP coming back on");
 });
 
 test("a working activity-panel follow-up keeps the explicit queue path", async (t) => {
@@ -7603,7 +7629,7 @@ test("ACP activity header counts reconcile across collapse, expansion, filters a
   const NOW = "counts-new";
   const turns = [OLD, NOW];
   // One current failure and four idle sessions share the chat with 56
-  // historical failures. The two surfaces can browse different turn scopes.
+  // historical failures. Each surface keeps its own turn scope.
   const f = fixture({
     childCount: 61,
     turnIds: turns,
@@ -7658,12 +7684,21 @@ test("ACP activity header counts reconcile across collapse, expansion, filters a
   const failedCount = (root) => find(root, (node) =>
     node.getAttribute("data-acp-session-filter") === "failed-turns").textContent;
 
-  assert.equal(failedCount(f.mount), "Failed turns (57)", "the shared scope counts every retained failure");
-  assert.equal(failedCount(f.workbenchMount), "Failed turns (57)", "both surfaces browse the same shared scope");
-  assert.match(inlineSummary().textContent, /4 waiting for follow-up/,
-    "the live counts survive the scope change");
-  assert.equal(inlineSummary().textContent, wbSummary().textContent,
-    "both surfaces report the same header counts");
+  const waiting = (summary) => find(summary, (node) =>
+    node.getAttribute("data-acp-summary-kind") === "waiting")?.textContent ?? null;
+  assert.equal(failedCount(f.mount), "Failed turns (56)", "the conversation counts only its earlier turn");
+  assert.equal(failedCount(f.workbenchMount), "Failed turns (1)", "the Workbench counts only its current turn");
+  assert.equal(waiting(inlineSummary()), null, "no open session belongs to the earlier turn");
+  assert.equal(waiting(wbSummary()), "4 waiting for follow-up");
+
+  // Clearing both scopes brings the two surfaces back to the same counts.
+  recentInline.fire("click");
+  currentWb.fire("click");
+  await flush();
+  assert.equal(failedCount(f.mount), "Failed turns (57)");
+  assert.equal(failedCount(f.workbenchMount), "Failed turns (57)");
+  assert.equal(inlineSummary().textContent, collapsedHeader, "the conversation returns to its first header");
+  assert.equal(wbSummary().textContent, collapsedHeader, "both surfaces report the same header counts");
 });
 
 test("session timing omits settled-only split lines when the running request split is unknown", async () => {
@@ -8656,6 +8691,89 @@ test("a poll that changes one field of a card replaces that row and keeps the ot
   assert.equal(row("timing"), before.timing, "the timing row is kept");
 });
 
+// Any replaced node or toggled control dirties layout for the whole chat
+// document, however small the panel's own JavaScript is.
+async function idleHistoryPanel(options = {}) {
+  const f = fixture({ childCount: 6, childData: (index, record) => ({ ...record,
+    status: index % 2 ? "cancelled" : "reconciliation-required" }), ...options });
+  await flush();
+  assert.ok(find(f.mount, (n) => n.getAttribute?.("data-acp-resume-row") === "child-01"), "the Resume rows are shown");
+  f.refresh = find(f.mount, (n) => n.getAttribute?.("aria-label") === "Refresh ACP activity");
+  return f;
+}
+const everyNode = (mount) => findAll(mount, (n) => n instanceof Element);
+
+test("a timer poll that changes nothing keeps every node and leaves Refresh alone", async () => {
+  const f = await idleHistoryPanel();
+  await pollList(f);
+  const before = everyNode(f.mount);
+  let toggles = 0, disabled = f.refresh.disabled, flushes = 0, rendering = false;
+  Object.defineProperty(f.refresh, "disabled", { configurable: true, get: () => disabled,
+    set(value) { disabled = value; toggles++; } });
+  const list = f.bridge.list;
+  f.bridge.list = async (params) => { const reply = await list(params); rendering = true; return reply; };
+  f.mount.checkVisibility = () => { if (rendering) flushes++; return true; };
+  await pollList(f);
+  rendering = false;
+  const after = everyNode(f.mount), kept = new Set(before);
+  assert.equal(after.filter((node) => !kept.has(node)).length, 0, "no node is replaced");
+  assert.equal(after.length, before.length);
+  assert.equal(toggles, 0, "Refresh is not disabled and enabled again");
+  assert.equal(flushes, 0, "nothing forces layout straight after the render");
+});
+
+test("a timer poll still shows a changed session and keeps the others", async () => {
+  const f = await idleHistoryPanel();
+  const row = (id) => find(f.mount, (n) => n.getAttribute?.("data-acp-resume-row") === id);
+  const same = row("child-02"), changed = row("child-01");
+  const list = f.bridge.list;
+  f.bridge.list = async (params) => { const reply = await list(params);
+    return { ...reply, children: reply.children.map((item) => item.childId === "child-01"
+      ? { ...item, label: "[workhorse] Renamed session" } : item) }; };
+  await pollList(f);
+  assert.ok(row("child-01") !== changed, "the changed row is rebuilt");
+  assert.match(row("child-01").textContent, /Renamed session/);
+  assert.ok(row("child-02") === same, "the unchanged row stays");
+});
+
+test("a Resume row kept across polls still selects its own session", async () => {
+  const f = await idleHistoryPanel();
+  const input = (id) => find(f.mount, (n) => n.getAttribute?.("data-acp-resume-focus") === "select:" + id);
+  const kept = input("child-02");
+  await pollList(f);
+  assert.ok(input("child-02") === kept, "the unchanged row stays");
+  kept.checked = true; kept.fire("change");
+  await flush();
+  assert.equal(input("child-02").checked, true);
+  assert.equal(input("child-01").checked, false);
+  await pollList(f);
+  assert.equal(input("child-02").checked, true, "the selection survives the next poll");
+  input("child-02").checked = false; input("child-02").fire("change");
+  await flush();
+  assert.equal(input("child-02").checked, false);
+});
+
+test("Refresh is disabled for its own load, and a click during a timer poll reads the list again", async () => {
+  const f = await idleHistoryPanel();
+  const list = f.bridge.list;
+  let release, calls = 0;
+  f.bridge.list = async (params) => { calls++; await new Promise((resolve) => { release = resolve; }); return list(params); };
+  for (let i = 0; i < 4; i++) f.fireTimer();
+  await flush(3);
+  assert.equal(calls, 1);
+  assert.equal(f.refresh.disabled, false, "a timer poll leaves the control usable");
+  f.refresh.fire("click");
+  await flush(3);
+  release(); await flush(5);
+  assert.equal(calls, 2, "the click is not lost");
+  release(); await flush();
+  f.refresh.fire("click");
+  await flush(3);
+  assert.equal(f.refresh.disabled, true);
+  release(); await flush();
+  assert.equal(f.refresh.disabled, false);
+});
+
 test("a poll that changes nothing rewrites no overview text", async () => {
   const f = fixture({ childCount: 3 });
   await flush();
@@ -9337,13 +9455,13 @@ test("every role box and the failed card are native disclosures in one shared gr
   assert.equal(cardSummary(failedCard(f.mount)).textContent, "Failed turn1 session");
 });
 
-test("the shared grid steps from one to four capped columns and stretches each row", async () => {
+test("the shared grid steps from one to four capped columns and keeps each card at its own height", async () => {
   const f = roleBoxFixture();
   await flush();
   const css = panelStyle(f.mount);
   assert.match(css, /\[data-acp-sessions-by-role-body\]\{container:acp-sessions\/inline-size;/,
     "the body is the size container, so the Workbench and the conversation choose their own columns");
-  assert.match(css, /\[data-acp-sessions-grid\]\{--acp-sessions-columns:1;display:grid;grid-template-columns:repeat\(var\(--acp-sessions-columns\),minmax\(0,22rem\)\);align-items:stretch;/);
+  assert.match(css, /\[data-acp-sessions-grid\]\{--acp-sessions-columns:1;display:grid;grid-template-columns:repeat\(var\(--acp-sessions-columns\),minmax\(0,22rem\)\);align-items:start;/);
   const columns = (rem) => new RegExp("@container acp-sessions \\(min-width:" + rem + "rem\\)\\{[^{]*\\{--acp-sessions-columns:(\\d)\\}\\}");
   assert.equal(css.match(columns(37))[1], "2", "two cards keep at least 18rem each");
   assert.equal(css.match(columns(56))[1], "3");
@@ -9351,9 +9469,11 @@ test("the shared grid steps from one to four capped columns and stretches each r
   assert.doesNotMatch(css, /@container acp-sessions \(min-width:(?:19|29|38)rem\)/);
   assert.match(css, /\[data-acp-sessions-grid\] :is\(\[data-acp-activity-mini\],\[data-acp-activity-mini-groups\],\[data-acp-activity-mini-failed\]\)\{display:contents\}/,
     "the render hosts take no box, so every card is a grid cell");
-  assert.match(css, /\[data-acp-sessions-grid\] :is\(\[data-acp-activity-mini-group\],\[data-acp-failed-card\]\)\{display:block;[^}]*align-self:stretch;/,
-    "an open card takes the height of the tallest card in its row");
-  assert.match(css, /:not\(\[open\]\)\{align-self:start;padding-block:4px\}/, "a collapsed card is compact");
+  const cardRules = css.match(/\[data-acp-sessions-grid\] :is\(\[data-acp-activity-mini-group\],\[data-acp-failed-card\]\)[^{]*\{[^}]*\}/g);
+  assert.ok(cardRules?.length >= 2, "open and collapsed cards are both styled");
+  for (const rule of cardRules) assert.doesNotMatch(rule, /align-self|[{;](?:min-)?height:/,
+    "a tall neighbour never stretches a card");
+  assert.ok(cardRules.some((rule) => /:not\(\[open\]\)\{padding-block:4px\}/.test(rule)), "a collapsed card is compact");
   assert.match(css, /summary\[data-acp-activity-mini-head\]::-webkit-details-marker\{display:none\}/);
   assert.match(css, /\[open\]>summary\[data-acp-activity-mini-head\]::before\{content:'▾'\}/);
   assert.match(css, /\[data-acp-activity-mini-items\]\{display:grid;grid-template-columns:minmax\(2rem,max-content\) max-content max-content minmax\(max-content,1fr\);[^}]*overflow-x:auto;/,
@@ -10481,8 +10601,8 @@ test("a saved card stops saying ACP is off once ACP is on, even when the live li
     return { ...await read.call(this, params), storedOnly: !f.bridge.acpEnabled };
   };
   await flush();
-  const card = sessionCard(f, "child-01");
-  card.open = true; card.fire("toggle"); await flush();
+  assert.equal(sessionCards(f.mount).length, 0, "a closed session waits for explicit closed visibility");
+  const card = await revealClosedSession(f);
   assert.match(card.textContent, /live status unavailable while ACP is off/);
   const reads = recordReads(f);
   f.bridge.list = async () => { throw new Error("live list unavailable"); };

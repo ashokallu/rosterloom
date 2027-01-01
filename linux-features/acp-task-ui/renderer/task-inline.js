@@ -169,6 +169,22 @@ function acpTaskInlineFactory() {
     var next = value === undefined || value === null ? "" : String(value);
     if (target[name] !== next) target[name] = next;
   }
+  // Child lists are derived again on every poll. Replacing them with identical
+  // nodes dirties layout for the whole chat document, which the visibility
+  // check after the render then has to flush. Nodes that did not change stay,
+  // with the handlers they were built with, so those handlers must read live
+  // state, and whatever tells two nodes apart must be in their markup.
+  function syncChildren(parent, next) {
+    var current = Array.from(parent.childNodes || parent.children);
+    var changed = current.length !== next.length;
+    var nodes = next.map(function (fresh, index) {
+      var old = current[index];
+      if (old === fresh || (old && typeof old.isEqualNode === "function" && old.isEqualNode(fresh))) return old;
+      changed = true;
+      return fresh;
+    });
+    if (changed) parent.replaceChildren.apply(parent, nodes);
+  }
   function validResumeTurnId(value){return typeof value==="string"&&value!=="unknown"&&/^[A-Za-z0-9:._-]{1,256}$/.test(value)?value:null;}
   function bridge() {
     try { return globalThis.__codexLinuxAcpTaskUiBridge || null; }
@@ -9095,14 +9111,13 @@ function acpTaskInlineFactory() {
     var focusedHead = focusedMiniHead(host);
     var focusAfter = null;
     captureMiniCards(state, "role:");
-    host.replaceChildren();
     if (!groups.size) {
       var unverified = state.hasSnapshot && state.renderedActivityFreshness === "unavailable" &&
         !state.storedOnly && taskAcpOn(state.taskId);
       var empty = node("p", unverified ? "Open ACP sessions are unverified." : "No open ACP sessions.");
       empty.setAttribute("data-acp-activity-mini-empty", "");
       empty.setAttribute("role", "status");
-      host.appendChild(empty);
+      syncChildren(host, [empty]);
       syncSessionsByRole(state);
       return;
     }
@@ -9197,7 +9212,9 @@ function acpTaskInlineFactory() {
       box.appendChild(list);
       wrap.appendChild(box);
     });
-    host.appendChild(wrap);
+    // Two rows can look the same and open different sessions, so these are
+    // always rebuilt rather than compared.
+    host.replaceChildren(wrap);
     syncSessionsByRole(state);
     if (focusAfter && typeof focusAfter.focus === "function") {
       try { focusAfter.focus({ preventScroll: true }); } catch (focusError) { focusAfter.focus(); }
@@ -9264,7 +9281,7 @@ function acpTaskInlineFactory() {
     var parts = [label, node("small", count + (count === 1 ? " session" : " sessions"))];
     // A status group already names its one status in the title.
     if (!isStatus && statuses && statuses.size) parts.push(sessionGroupStatusRow(statuses));
-    group.summary.replaceChildren.apply(group.summary, parts);
+    syncChildren(group.summary, parts);
   }
   function updateActivityToolbar(state) {
     if (!state.activityExpandAll || !state.activityCollapseAll) return;
@@ -9893,8 +9910,8 @@ function acpTaskInlineFactory() {
   // Failure banners carry their severity as an attribute, so CSS can present a
   // failed snapshot as one compact status without changing the message text.
   function setActivityStatus(state, text, severity) {
-    state.status.textContent = text;
-    if (severity) state.status.setAttribute("data-acp-activity-severity", severity);
+    setText(state.status, text);
+    if (severity) setAttr(state.status, "data-acp-activity-severity", severity);
     else state.status.removeAttribute("data-acp-activity-severity");
   }
   function resolveResumeScopeState(state, retainedInfo, lastTurnId, recentTurnId, recentTurnDistance, currentTurnId, orderCache, rows = state.children) {
@@ -10124,8 +10141,10 @@ function acpTaskInlineFactory() {
     else setText(state.resumeStatus, "Select valid sessions or leave unselected to check all in this Resume scope. Check eligibility reads exact session state and never replays a prompt.");
     state.resumeStatus.setAttribute("data-acp-resume-severity", (!state.hasSnapshot && state.snapshotFailed) || state.resumeCheckError ? "error" :
       (state.snapshotFailed || uncheckedResumeIds(state).length > 0 || evidenceCounts.stale > 0 || !taskAcpOn(state.taskId)) ? "warning" : "info");
-    state.resumeGroupsNode.replaceChildren();
+    // A row kept from an earlier render resolves against the latest arguments.
+    state.resumeRenderArgs = [lastTurnId, recentTurnId, recentTurnDistance, currentTurnId, retainedInfo];
     if (!state.resumeDetails.open) {
+      syncChildren(state.resumeGroupsNode, []);
       updateResumeControls(state, candidates.length);
       return;
     }
@@ -10135,7 +10154,6 @@ function acpTaskInlineFactory() {
       var group = sessionGroupFor(state, kind, true, key);
       updateSessionGroup(group, kind, count, role);
       group.element.setAttribute("data-acp-resume-group-kind", role ? "role" : "agent");
-      group.body.replaceChildren();
       activeResumeGroups.add(key);
       return group;
     }
@@ -10149,8 +10167,8 @@ function acpTaskInlineFactory() {
       return buckets;
     }
     var rowViewSignature = cardViewSignature(state);
-    function appendResumeRows(container, items) {
-      items.forEach(function (item) {
+    function resumeRows(items) {
+      return items.map(function (item) {
         var card = state.cards.get(item.childId);
         if (!card) { card = createCard(state, item); state.cards.set(item.childId, card); }
         var rowCardSignature = cardRenderSignature(state, item, rowViewSignature);
@@ -10162,6 +10180,8 @@ function acpTaskInlineFactory() {
         }
         var row = node("div");
         row.setAttribute("data-acp-resume-row", item.childId);
+        // The checkbox state is a property, which a markup comparison misses.
+        row.setAttribute("data-acp-resume-row-selected", String(state.resumeSelection.has(item.childId)));
         var choice = node("label");
         choice.setAttribute("data-acp-resume-choice", "");
         var input = node("input");
@@ -10174,7 +10194,7 @@ function acpTaskInlineFactory() {
         input.addEventListener("change", function () {
           if (input.checked) state.resumeSelection.add(item.childId);
           else state.resumeSelection.delete(item.childId);
-          renderResumeSessions(state, lastTurnId, recentTurnId, recentTurnDistance, currentTurnId, retainedInfo);
+          renderResumeSessions.apply(null, [state].concat(state.resumeRenderArgs));
         });
         var names = node("span");
         names.setAttribute("data-acp-resume-identity", "");
@@ -10219,7 +10239,7 @@ function acpTaskInlineFactory() {
           rowResume.setAttribute("aria-label", "Resume saved session " + sessionTitle(item) + " without first checking eligibility");
           rowResume.addEventListener("click", function () {
             if (rowResume.disabled) return;
-            resumeChild(state, card);
+            resumeChild(state, state.cards.get(item.childId) || card);
           });
           rowActions.appendChild(rowResume);
         }
@@ -10230,28 +10250,32 @@ function acpTaskInlineFactory() {
         view.addEventListener("click", function () { revealChild(state, { childId: item.childId }, false); });
         rowActions.appendChild(view);
         row.append(choice, reason, rowActions);
-        container.appendChild(row);
+        return row;
       });
     }
+    var resumeNodes = [];
     if (state.resumeGroupRole.checked) {
       resumeBuckets(candidates, roleId).forEach(function (items, role) {
         var roleGroup = resumeGroup(role, true, "", items.length);
         if (state.resumeGroupAgent.checked) {
+          var agentNodes = [];
           resumeBuckets(items, function (item) { return canonicalAgentKind(item.agentKind); }).forEach(function (agentItems, kind) {
             var agentGroup = resumeGroup(kind, false, role, agentItems.length);
-            appendResumeRows(agentGroup.body, agentItems);
-            roleGroup.body.appendChild(agentGroup.element);
+            syncChildren(agentGroup.body, resumeRows(agentItems));
+            agentNodes.push(agentGroup.element);
           });
-        } else appendResumeRows(roleGroup.body, items);
-        state.resumeGroupsNode.appendChild(roleGroup.element);
+          syncChildren(roleGroup.body, agentNodes);
+        } else syncChildren(roleGroup.body, resumeRows(items));
+        resumeNodes.push(roleGroup.element);
       });
     } else if (state.resumeGroupAgent.checked) {
       resumeBuckets(candidates, function (item) { return canonicalAgentKind(item.agentKind); }).forEach(function (items, kind) {
         var agentGroup = resumeGroup(kind, false, "", items.length);
-        appendResumeRows(agentGroup.body, items);
-        state.resumeGroupsNode.appendChild(agentGroup.element);
+        syncChildren(agentGroup.body, resumeRows(items));
+        resumeNodes.push(agentGroup.element);
       });
-    } else appendResumeRows(state.resumeGroupsNode, candidates);
+    } else resumeNodes = resumeRows(candidates);
+    syncChildren(state.resumeGroupsNode, resumeNodes);
     state.resumeGroups.forEach(function (group, key) {
       if (!activeResumeGroups.has(key) && group.element.parentNode) group.element.parentNode.removeChild(group.element);
     });
@@ -10684,7 +10708,6 @@ function acpTaskInlineFactory() {
     state.successorSource = null;
     state.sessionOrder = state.children.map(function (item) { return item.childId; });
     state.reorderRequested = false;
-    state.currentTurnHint.replaceChildren();
     setText(state.turnValue, turnId ? state.activeTurnId ? "Active" : "Idle" : "No turn loaded");
     state.turnValue.style.color = state.activeTurnId ? "color-mix(in srgb,#22c55e 65%,CanvasText)" : "inherit";
     // The shortcut list follows the same chat-turn union as the Sessions
@@ -10708,6 +10731,8 @@ function acpTaskInlineFactory() {
     if (state.shortcutExplanation) state.shortcutExplanation.hidden = !related.length;
     state.shortcutDetails.hidden = !related.length;
     setText(state.shortcutCount, " · " + related.length);
+    var shortcuts = [];
+    state.shortcutHistoryScope = historyScope;
     related.slice(0, 8).forEach(function (item) {
       var purpose = visibleSessionPurpose(item.currentPurpose) || visibleSessionPurpose(item.label);
       var link = node("button");
@@ -10728,20 +10753,21 @@ function acpTaskInlineFactory() {
         activityLabel(item, state, item.messageTiming || (card && card.derivedMessageTiming), card);
       link.setAttribute("data-acp-session-link", item.childId);
       link.addEventListener("click", function () { revealChild(state, { childId: item.childId }, false); });
-      state.currentTurnHint.appendChild(link);
+      shortcuts.push(link);
     });
     if (related.length > 8) {
       var more = node("button", "View sessions in this scope");
       more.type = "button";
       more.addEventListener("click", function () {
-        if (!historyScope)
+        if (!state.shortcutHistoryScope)
           state.currentTurnFilter.checked = !state.teamFilter.checked && !state.panelOriginFilter.checked;
         state.page = 0;
         rememberCurrentTurnFilter(state);
         renderPage(state);
       });
-      state.currentTurnHint.appendChild(more);
+      shortcuts.push(more);
     }
+    syncChildren(state.currentTurnHint, shortcuts);
     // The turn diagnostics name one turn. A poll re-renders the page every
     // few seconds, and recreating this block every time threw a subtree
     // away and made the renderer restyle it: measured at 15ms of style
@@ -11875,7 +11901,7 @@ function acpTaskInlineFactory() {
       return state.loadPromise || Promise.resolve();
     }
     var host = bridge();
-    state.refresh.disabled = false;
+    setFlag(state.refresh, "disabled", false);
     if (!host || typeof host.list !== "function") {
       noteSnapshotFailure(state);
       renderPage(state);
@@ -11891,7 +11917,9 @@ function acpTaskInlineFactory() {
     if (state.activityRefreshTimer != null) clearTimeout(state.activityRefreshTimer);
     state.activityRefreshTimer = null;
     state.loading = true;
-    state.refresh.disabled = true;
+    // A timer poll leaves Refresh alone: toggling it twice per poll lays out the
+    // whole chat document twice. A click meanwhile queues a reload above.
+    if (!(options?.quiet && options.automatic)) state.refresh.disabled = true;
     var enabledAtStart = taskAcpOn(state.taskId);
     var acpEpochAtStart = state.acpEpoch;
     var revealAtStart = state.pendingReveal;
@@ -12000,7 +12028,7 @@ function acpTaskInlineFactory() {
       }
     }).finally(function () {
       state.loading = false;
-      state.refresh.disabled = false;
+      setFlag(state.refresh, "disabled", false);
       if (state.loadPromise === loadPromise) state.loadPromise = null;
       if (state.reloadAfterLoad) { state.reloadAfterLoad = false; return load(state, false, { quiet: true }); }
       scheduleActivityRefresh(state);
@@ -12279,7 +12307,12 @@ function acpTaskInlineFactory() {
   // A child change that arrived while the panel was hidden skipped the read an
   // open card needs. The list summary need not differ, so read it explicitly.
   function readDeferredCards(state) {
-    if (!active(state) || !isSurfaceVisible(state.root)) return;
+    if (!active(state)) return;
+    // This runs right after a render, when asking for visibility flushes style
+    // and layout for the whole document. Ask only if a read is waiting on it.
+    var waiting = !!(state.cardReadQueue && state.cardReadQueue.size);
+    state.cards.forEach(function (card) { if (card.detailDeferredWhileHidden) waiting = true; });
+    if (!waiting || !isSurfaceVisible(state.root)) return;
     var deferred = [];
     state.cards.forEach(function (card) {
       if (!card.detailDeferredWhileHidden) return;
