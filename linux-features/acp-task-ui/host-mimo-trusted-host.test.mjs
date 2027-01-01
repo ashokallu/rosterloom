@@ -602,7 +602,7 @@ test("a selected MiMo host session runs the retained runtime as the desktop user
   await assert.rejects(adapter.createSession({ childId: "mimo-after-revoke", parentTaskId: "mimo-task",
     targetMode: "isolated-worktree", target: clone, worktree, selection, trustedHost,
     writerScopeAuthority: { schema: 1, isCurrent: () => true } }), (error) =>
-    error.code === "MIMO_TRUSTED_HOST_LAUNCH_REFUSED" &&
+    error.code === "ACP_TRUSTED_HOST_SELECTION_RETIRED" &&
     ["selection-not-ready", "grant-revoked"].includes(error.launchReason));
   assert.equal(hostLaunches, 2);
   assert.equal(f.state.confined, 0);

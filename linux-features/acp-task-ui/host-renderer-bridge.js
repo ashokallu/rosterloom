@@ -543,14 +543,17 @@ authVersions[kind]=(authVersions[kind]||0)+1;
 accountAuth[kind]={version:authVersions[kind],authRefresh:row.authRefresh,credentialExpiry:row.credentialExpiry};
 }
 function updateAuth(kind,value,expiry){
+var beforeSignature=signaledInventorySignature;
 function update(row){if(row.kind!==kind)return row;var next=Object.assign({},row,{authRefresh:authState(value)});if(expiry!==undefined){var normalized=normalizeAgent(Object.assign({},next,{credentialExpiry:expiry}),false);next.credentialExpiry=normalized?normalized.row.credentialExpiry:null;}return next;}
 recordAccountAuth(kind,update(inventory.find(function(row){return row.kind===kind;})||Object.assign({kind:kind,label:kind},accountAuth[kind])));
-inventory=inventory.map(update);admitted=admitted.map(update);signalInventory();
+inventory=inventory.map(update);admitted=admitted.map(update);
+if(beforeSignature===null||inventorySemanticSignature()!==beforeSignature)signalInventory();
 }
 function agyConnectPhase(value){var phase=value&&typeof value==="object"&&typeof value.phase==="string"?value.phase:"";return /^[a-z][a-z-]{0,31}$/.test(phase)?phase:"unavailable";}
 var agentRefreshPromise=null;
 var inventoryFlight=null,authStatusFlight=null,operationSequence=0,modelOperations=Object.create(null),authVersions=Object.create(null),accountAuth=Object.create(null),authChoices=Object.create(null);
-var agentLoaded=false,agentStartupPending=false,hostStartupPending=false,startupReadinessManaged=false,startupRefreshTimer=null,startupRefreshDelayMs=1000,slowPiPolls=0,piInventoryFlight=null,pausePolicyRevision=null,pausePolicyPoll=null;
+var STARTUP_BACKOFF_MS=[1000,2000,5000];
+var agentLoaded=false,agentStartupPending=false,hostStartupPending=false,startupReadinessManaged=false,startupRefreshTimer=null,startupRefreshDelayMs=STARTUP_BACKOFF_MS[0],startupRefreshTimerDelayMs=0,startupRefreshDeferredHidden=false,unchangedStartupPolls=0,slowPiPolls=0,piInventoryFlight=null,pausePolicyRevision=null,pausePolicyPoll=null,signaledInventorySignature=null;
 var agentProjectRoot=null,agentStates=null,projectInventories=new Map();
 function projectInventorySnapshot(){return{agentStates:agentStates,agents:inventory.slice(),eligibleAgents:admitted.slice(),
 unavailableReason:unavailable,ready:agentLoaded,initializing:agentStartupPending,hostStartupPending:hostStartupPending,
@@ -637,8 +640,54 @@ scheduleStartupCatalogs(inventory);
 // reads the same deadline signals nothing, so the clock has to repaint it.
 var signaledExpiryClock="";
 function expiryClock(){var now=Date.now();return inventory.map(function(row){var left=Date.parse(row.credentialExpiry?.expiresAt??"")-now;return Number.isFinite(left)?row.kind+":"+(left<=0?"expired":left<=1800000?"soon"+Math.ceil(left/60000):"ok"):"";}).join("|");}
+function semanticAgentRow(row){
+if(!row||typeof row!=="object")return row;
+var copy=Object.assign({},row);
+delete copy.catalogRefreshedAtMs;
+delete copy.availableModelCatalogObservedAt;
+if(copy.modelDiscovery&&typeof copy.modelDiscovery==="object"){
+var md=Object.assign({},copy.modelDiscovery);
+delete md.observedAt;
+if(Number.isFinite(md.limitedUntilMs))md.limitedExpired=Date.now()>=md.limitedUntilMs;
+copy.modelDiscovery=md;
+}
+if(copy.credentialExpiry&&typeof copy.credentialExpiry==="object"){
+var ce=Object.assign({},copy.credentialExpiry);
+delete ce.observedAt;
+copy.credentialExpiry=ce;
+}
+if(copy.authRefresh&&typeof copy.authRefresh==="object"){
+var ar=Object.assign({},copy.authRefresh);
+delete ar.lastCheckedAt;
+copy.authRefresh=ar;
+}
+return copy;
+}
+function sortedObjectEntries(value){
+if(!value||typeof value!=="object")return null;
+return Object.keys(value).sort().map(function(key){return[key,value[key]];});
+}
+function inventorySemanticSignature(){
+return JSON.stringify({
+ready:agentLoaded,
+initializing:agentStartupPending,
+hostStartupPending:hostStartupPending,
+startupReadinessManaged:startupReadinessManaged,
+unavailable:unavailable,
+trustedHostRoutesRevision:trustedHostRoutesRevision,
+pausePolicyRevision:pausePolicyRevision,
+projectRoot:agentProjectRoot,
+agentStates:sortedObjectEntries(agentStates),
+hostCapabilities:hostCapabilities,
+hostDispatchCapabilities:hostDispatchCapabilities,
+expiryClock:expiryClock(),
+admitted:admitted,
+inventory:inventory.map(semanticAgentRow)
+});
+}
 function signalInventory(){
 signaledExpiryClock=expiryClock();
+signaledInventorySignature=inventorySemanticSignature();
 if(typeof document==="undefined"||!document||typeof document.dispatchEvent!=="function"||typeof Event!=="function")return;
 try{document.dispatchEvent(new Event("codex-acp-inventory-change"));}catch(_){/* A detached renderer has no listeners. */}
 }
@@ -736,24 +785,60 @@ function noteTrustedHostRoutesRevision(json){
 var revision=json&&json.trustedHostRoutesRevision;
 if(Number.isSafeInteger(revision)&&revision>=0)trustedHostRoutesRevision=Math.max(trustedHostRoutesRevision,revision);
 }
-function updateStartupPending(json,rows){
+function piPendingRoutes(rows){
+return rows.filter(function(row){return row.kind==="pi";}).flatMap(function(row){return row.routeStates.filter(function(route){return route.state==="pending";});});
+}
+function isTimedOutPiOnly(rows){
+var list=rows||inventory;
+var rowsPending=list.some(function(row){return row.status==="startup-pending";});
+var piPending=piPendingRoutes(list);
+return !hostStartupPending&&!rowsPending&&piPending.length>0&&piPending.every(function(route){return route.timedOut;});
+}
+function clearStartupRefreshTimer(){
+if(startupRefreshTimer!==null&&typeof clearTimeout==="function")clearTimeout(startupRefreshTimer);
+startupRefreshTimer=null;
+startupRefreshTimerDelayMs=0;
+}
+function recordStartupPollOutcome(changed,rows){
+if(!agentStartupPending){
+slowPiPolls=0;unchangedStartupPolls=0;startupRefreshDelayMs=STARTUP_BACKOFF_MS[0];
+return;
+}
+// A Pi timeout releases the caller, not the underlying check. Keep polling
+// until it settles, backing off when every remaining route has timed out.
+if(isTimedOutPiOnly(rows)){
+unchangedStartupPolls=0;
+startupRefreshDelayMs=Math.min(30000,5000*Math.pow(2,Math.min(slowPiPolls++,3)));
+return;
+}
+slowPiPolls=0;
+if(changed){
+unchangedStartupPolls=0;
+startupRefreshDelayMs=STARTUP_BACKOFF_MS[0];
+if(startupRefreshTimer!==null&&startupRefreshTimerDelayMs!==startupRefreshDelayMs)clearStartupRefreshTimer();
+}else{
+unchangedStartupPolls=Math.min(unchangedStartupPolls+1,STARTUP_BACKOFF_MS.length-1);
+startupRefreshDelayMs=STARTUP_BACKOFF_MS[unchangedStartupPolls];
+}
+}
+function updateStartupPending(json,rows,deferDelay){
 noteTrustedHostRoutesRevision(json);
 noteHostCapabilities(json);
 if(json.startupReadinessManaged===true)startupReadinessManaged=true;
-var piPending=rows.filter(function(row){return row.kind==="pi";}).flatMap(function(row){return row.routeStates.filter(function(route){return route.state==="pending";});});
+var piPending=piPendingRoutes(rows);
 hostStartupPending=json.startupPending===true;
 // A scoped response can report that the host has finished while other rows
 // still contain their initial snapshots. Keep refreshing those rows as well.
 var rowsPending=rows.some(function(row){return row.status==="startup-pending";});
 agentStartupPending=hostStartupPending||piPending.length>0||rowsPending;
-if(!agentStartupPending&&startupRefreshTimer!==null&&typeof clearTimeout==="function"){
-clearTimeout(startupRefreshTimer);startupRefreshTimer=null;
+if(!agentStartupPending){
+clearStartupRefreshTimer();
+startupRefreshDeferredHidden=false;
+slowPiPolls=0;unchangedStartupPolls=0;startupRefreshDelayMs=STARTUP_BACKOFF_MS[0];
+return;
 }
-// A Pi timeout releases the caller, not the underlying check. Keep polling
-// until it settles, backing off when every remaining route has timed out.
-if(!hostStartupPending&&!rowsPending&&piPending.length>0&&piPending.every(function(route){return route.timedOut;})){
-startupRefreshDelayMs=Math.min(30000,5000*Math.pow(2,Math.min(slowPiPolls++,3)));
-}else{slowPiPolls=0;startupRefreshDelayMs=1000;}
+if(deferDelay===true)return;
+recordStartupPollOutcome(true,rows);
 }
 function applyInventory(json,operation,authSnapshot){
 agentStates=json&&json.agentStates&&typeof json.agentStates==='object'?json.agentStates:null;
@@ -786,13 +871,15 @@ if(row.eligible&&!(modelOperations[row.kind]>operation)){
 row.catalogRefreshedAtMs=modelSuccessAt[row.kind]=Date.now();
 }
 });
-agentLoaded=true;updateStartupPending(json,rows);
+agentLoaded=true;updateStartupPending(json,rows,true);
 if(typeof json.pausePolicyRevision==="string"&&/^[a-f0-9]{64}$/.test(json.pausePolicyRevision))pausePolicyRevision=json.pausePolicyRevision;
 inventoryObservedAtMs=Math.max(Date.now(),inventoryObservedAtMs+1);
-signalInventory();
+var changed=inventorySemanticSignature()!==signaledInventorySignature;
+recordStartupPollOutcome(changed,rows);
+if(changed)signalInventory();
 scheduleStartupCatalogs(rows);
 }
-function applyScopedInventory(json,kind,operation,authSnapshot,allowMissing){
+function applyScopedInventory(json,kind,operation,authSnapshot,allowMissing,options){
 var all=Array.isArray(json&&json.agents)?json.agents:[],eligible=Array.isArray(json&&json.eligibleAgents)?json.eligibleAgents:null;
 if(all.length!==1||all[0]&&all[0].kind!==kind||eligible===null||eligible.length>1||
 eligible.some(function(row){return !row||row.kind!==kind;}))return false;
@@ -816,8 +903,16 @@ if(Number.isFinite(previous.catalogRefreshedAtMs))normalized.row.catalogRefreshe
 if(prior===-1)inventory.push(normalized.row);
 else inventory.splice(prior,1,normalized.row);
 admitted=inventory.filter(function(row){return row.eligible===true;}).map(function(row){return{kind:row.kind,label:row.label,capabilities:row.capabilities};});
-updateStartupPending(json,inventory);
-signalInventory();scheduleStartupCatalogs([normalized.row]);return true;
+updateStartupPending(json,inventory,true);
+var changed=inventorySemanticSignature()!==signaledInventorySignature;
+if(options&&typeof options.onChanged==="function"){
+options.onChanged(changed);
+if(changed)recordStartupPollOutcome(true,inventory);
+}else{
+recordStartupPollOutcome(changed,inventory);
+}
+if(changed)signalInventory();
+scheduleStartupCatalogs([normalized.row]);return true;
 }
 function applyAgentRefresh(json,kind,authVersion){
 var eligibleAgent=json&&json.eligibleAgent,rawAgent=json&&json.agent;
@@ -840,17 +935,47 @@ var priorEligible=admitted.findIndex(function(agent){return agent.kind===kind;})
 if(priorEligible===-1)admitted.push(eligibleRow);else admitted.splice(priorEligible,1,eligibleRow);
 normalized.row.catalogRefreshedAtMs=modelSuccessAt[kind]=modelInventoryUpdatedAtMs=Date.now();
 noteTrustedHostRoutesRevision(json);
-signalInventory();
+if(inventorySemanticSignature()!==signaledInventorySignature)signalInventory();
 return true;
+}
+function runStartupRefreshPoll(){
+if(!acpStartupEnabled||!agentStartupPending)return;
+if(startupReadinessManaged){refreshAgents(false,false,true);return;}
+if(!refreshStartupRows()){if(hostStartupPending)refreshAgents(false,false,true);else refreshPendingPi();}
 }
 function scheduleStartupRefresh(){
 if(!acpStartupEnabled||!agentStartupPending||startupRefreshTimer!==null||typeof setTimeout!=="function")return;
-startupRefreshTimer=setTimeout(function(){startupRefreshTimer=null;
+if(typeof document!=="undefined"&&document&&document.visibilityState==="hidden"){
+startupRefreshDeferredHidden=true;
+return;
+}
+startupRefreshDeferredHidden=false;
+var delayMs=startupRefreshDelayMs;
+startupRefreshTimerDelayMs=delayMs;
+startupRefreshTimer=setTimeout(function(){startupRefreshTimer=null;startupRefreshTimerDelayMs=0;
 if(!acpStartupEnabled||!agentStartupPending)return;
-if(startupReadinessManaged){refreshAgents(false,false);return;}
-if(!refreshStartupRows()){if(hostStartupPending)refreshAgents(false,false);else refreshPendingPi();}
-},startupRefreshDelayMs);
+if(typeof document!=="undefined"&&document&&document.visibilityState==="hidden"){
+startupRefreshDeferredHidden=true;
+return;
+}
+runStartupRefreshPoll();
+},delayMs);
 if(startupRefreshTimer&&typeof startupRefreshTimer.unref==="function")startupRefreshTimer.unref();
+}
+function resumeStartupRefreshOnVisible(){
+if(!acpStartupEnabled||!agentStartupPending)return;
+if(typeof document!=="undefined"&&document&&document.visibilityState==="hidden")return;
+if(startupRefreshDeferredHidden){
+startupRefreshDeferredHidden=false;
+unchangedStartupPolls=0;
+clearStartupRefreshTimer();
+if(!isTimedOutPiOnly())startupRefreshDelayMs=STARTUP_BACKOFF_MS[0];
+runStartupRefreshPoll();
+return;
+}
+if(startupRefreshTimer===null&&inventoryFlight===null&&piInventoryFlight===null&&!Object.keys(selectedStartupFlights).length){
+scheduleStartupRefresh();
+}
 }
 function refreshStartupRows(){
 var pending=inventory.filter(function(row){return row.status==="startup-pending";}).map(function(row){return row.kind;});
@@ -861,16 +986,30 @@ function rotate(kinds){var offset=selectedStartupCursor%Math.max(1,kinds.length)
 var ordered=rotate(selected).concat(rotate(background));
 selectedStartupCursor++;
 var slots=Math.max(0,4-Object.keys(selectedStartupFlights).length);
-ordered.filter(function(kind){return !selectedStartupFlights[kind]&&!modelRefreshes[kind];}).slice(0,slots).forEach(function(kind){
-if(selectedStartupFlights[kind]||modelRefreshes[kind])return;
+var toLaunch=ordered.filter(function(kind){return !selectedStartupFlights[kind]&&!modelRefreshes[kind];}).slice(0,slots);
+if(!toLaunch.length){scheduleStartupRefresh();return true;}
+var waveChanged=false,remaining=toLaunch.length,waveEpoch=acpStartupEpoch,hasOverflow=pending.length>toLaunch.length;
+toLaunch.forEach(function(kind){
+if(selectedStartupFlights[kind]||modelRefreshes[kind]){remaining--;return;}
 var operation=++operationSequence,epoch=acpStartupEpoch,authSnapshot=authVersions[kind]||0;
 modelOperations[kind]=operation;
 var flight=call("eligibleAgents",{kind:kind,preferCached:true,projectRoot:agentProjectRoot}).then(function(result){
-if(epoch===acpStartupEpoch&&acpStartupEnabled&&result.ok)applyScopedInventory(result.json,kind,operation,authSnapshot);
-}).catch(function(){}).then(function(){if(selectedStartupFlights[kind]===flight)delete selectedStartupFlights[kind];});
+if(epoch===acpStartupEpoch&&acpStartupEnabled&&result.ok)applyScopedInventory(result.json,kind,operation,authSnapshot,false,{onChanged:function(changed){if(changed)waveChanged=true;}});
+}).catch(function(){}).then(function(){
+if(selectedStartupFlights[kind]===flight)delete selectedStartupFlights[kind];
+remaining--;
+if(waveEpoch!==acpStartupEpoch||!acpStartupEnabled)return;
+if(remaining<=0){
+if(!waveChanged)recordStartupPollOutcome(false,inventory);
+scheduleStartupRefresh();
+}else if(hasOverflow){
+scheduleStartupRefresh();
+}
+});
 selectedStartupFlights[kind]=flight;
 });
-scheduleStartupRefresh();return true;
+if(remaining<=0)scheduleStartupRefresh();
+return true;
 }
 function refreshPendingPi(){
 if(!acpStartupEnabled||!agentStartupPending)return;
@@ -886,7 +1025,7 @@ startupRefreshDelayMs=Math.min(30000,Math.max(5000,startupRefreshDelayMs*2));
 }).then(function(){if(piInventoryFlight===flight)piInventoryFlight=null;scheduleStartupRefresh();});
 piInventoryFlight=flight;
 }
-function refreshAgents(automatic,forceFresh){
+function refreshAgents(automatic,forceFresh,isStartupPoll){
 if(!acpStartupEnabled||acpGlobalStartupPending()!==null)return Promise.resolve([]);
 if(agentRefreshPromise!==null)return agentRefreshPromise;
 if(automatic===true&&agentLoaded&&inQuietWindow(Math.max(inventoryObservedAtMs,modelInventoryUpdatedAtMs)))return Promise.resolve(admitted.slice());
@@ -908,9 +1047,13 @@ if(inventoryFlight!==flight||flight.epoch!==acpStartupEpoch||!acpStartupEnabled)
 unavailable=!result.ok?result.error:firstText(result.json.unavailable);
 if(result.ok&&!Array.isArray(result.json.eligibleAgents))unavailable="the host returned no usable eligible-agent list";
 if(result.ok&&Array.isArray(result.json.eligibleAgents)){applyInventory(result.json,flight.id,flight.authSnapshot);}
-else signalInventory();
+else{
+var errChanged=inventorySemanticSignature()!==signaledInventorySignature;
+if(isStartupPoll===true)recordStartupPollOutcome(errChanged,inventory);
+if(errChanged)signalInventory();
+}
 return admitted.slice();
-},function(error){if(inventoryFlight===flight&&flight.epoch===acpStartupEpoch&&acpStartupEnabled){unavailable=describe(error);signalInventory();}return admitted.slice();}).then(function(result){
+},function(error){if(inventoryFlight===flight&&flight.epoch===acpStartupEpoch&&acpStartupEnabled){unavailable=describe(error);var catchChanged=inventorySemanticSignature()!==signaledInventorySignature;if(isStartupPoll===true)recordStartupPollOutcome(catchChanged,inventory);if(catchChanged)signalInventory();}return admitted.slice();}).then(function(result){
 if(flight.timer!==null&&typeof clearTimeout==="function")clearTimeout(flight.timer);
 if(inventoryFlight===flight){inventoryFlight=null;agentRefreshPromise=null;
 if(acpStartupEnabled&&!agentAttempted)Promise.resolve().then(function(){refreshAgents();});
@@ -988,10 +1131,10 @@ acpStartupRevision=revision;
 acpDefaultEnabled=typeof defaultEnabled==="boolean"?defaultEnabled:enabled;
 if(acpStartupEnabled===enabled)return true;
 acpStartupEnabled=enabled;acpStartupEpoch++;
-admitted=[];inventory=[];unavailable=null;agentLoaded=false;agentAttempted=false;agentStartupPending=false;hostStartupPending=false;slowPiPolls=0;startupRefreshDelayMs=1000;
+admitted=[];inventory=[];unavailable=null;agentLoaded=false;agentAttempted=false;agentStartupPending=false;hostStartupPending=false;slowPiPolls=0;unchangedStartupPolls=0;startupRefreshDelayMs=STARTUP_BACKOFF_MS[0];startupRefreshDeferredHidden=false;signaledInventorySignature=null;pausePolicyRevision=null;
 agentStates=null;projectInventories.clear();
 trustedHostRoutesRevision=0;
-if(startupRefreshTimer!==null&&typeof clearTimeout==="function")clearTimeout(startupRefreshTimer);startupRefreshTimer=null;
+clearStartupRefreshTimer();
 if(inventoryFlight&&typeof inventoryFlight.retire==="function")inventoryFlight.retire();
 inventoryFlight=null;authStatusFlight=null;agentRefreshPromise=null;piInventoryFlight=null;
 Object.keys(modelOperations).forEach(function(kind){modelOperations[kind]=++operationSequence;});
@@ -1087,6 +1230,8 @@ var saved=projectInventories.get(root)||null;
 // Detach them before starting work for the new project; their completions
 // carry the old epoch and must not alter the new project's snapshot.
 if(inventoryFlight&&typeof inventoryFlight.retire==="function")inventoryFlight.retire();
+clearStartupRefreshTimer();
+startupRefreshDeferredHidden=false;slowPiPolls=0;unchangedStartupPolls=0;startupRefreshDelayMs=STARTUP_BACKOFF_MS[0];signaledInventorySignature=null;
 inventoryFlight=null;agentRefreshPromise=null;piInventoryFlight=null;
 selectedStartupFlights=Object.create(null);modelRefreshes=Object.create(null);modelRefreshKeys=Object.create(null);modelRefreshModes=Object.create(null);
 modelOperations=Object.create(null);modelSuccessAt=Object.create(null);modelInventoryUpdatedAtMs=0;
@@ -1183,6 +1328,7 @@ return inventory.every(function(row){return row.status!=="startup-pending"&&
 get agentInventoryPending(){return inventoryFlight!==null;},
 get agentInventoryObservedAtMs(){return inventoryObservedAtMs;},
 get trustedHostRoutesRevision(){return trustedHostRoutesRevision;},
+get pausePolicyRevision(){return pausePolicyRevision;},
 get supportsSteering(){return hostCapabilities.steering===true;},
 get supportsQueueing(){return hostCapabilities.queueing===true;},
 get dispatchCapabilities(){return hostDispatchCapabilities;},
@@ -2334,22 +2480,52 @@ return{ok:true,projectRoot:confirmed};
 };
 // Background auth changes need only a tiny metadata read, not another full
 // model discovery or writer verification campaign.
-if(typeof setInterval==="function"){
+function handleDocumentVisibilityChange(){
+if(typeof document==="undefined"||!document)return;
+if(document.visibilityState==="hidden"){
+if(acpStartupEnabled&&agentStartupPending){
+startupRefreshDeferredHidden=true;
+clearStartupRefreshTimer();
+}
+return;
+}
+if(acpStartupEnabled&&expiryClock()!==signaledExpiryClock)signalInventory();
+resumeStartupRefreshOnVisible();
+}
+var authStatusTimer=null,pausePolicyTimer=null,projectAgentSettingsTimer=null;
 function checkAgentAuthStatus(){
 if(typeof document!=="undefined"&&document.visibilityState==="hidden")return;
 if(acpStartupEnabled&&expiryClock()!==signaledExpiryClock)signalInventory();
 if(inventory.some(function(row){return ["grok-build","mcode","claude-code"].includes(row.kind);}))bridge.refreshAgentAuthStatus().catch(function(){});
 }
-var authStatusTimer=setInterval(checkAgentAuthStatus,60000);
-var pausePolicyTimer=setInterval(checkPausePolicy,30000);
-var projectAgentSettingsTimer=setInterval(checkProjectAgentSettings,15000);
+if(typeof setInterval==="function"){
+authStatusTimer=setInterval(checkAgentAuthStatus,60000);
+pausePolicyTimer=setInterval(checkPausePolicy,30000);
+projectAgentSettingsTimer=setInterval(checkProjectAgentSettings,15000);
 if(authStatusTimer&&typeof authStatusTimer.unref==="function")authStatusTimer.unref();
 if(pausePolicyTimer&&typeof pausePolicyTimer.unref==="function")pausePolicyTimer.unref();
 if(projectAgentSettingsTimer&&typeof projectAgentSettingsTimer.unref==="function")projectAgentSettingsTimer.unref();
-if(typeof globalThis.addEventListener==="function"){
-globalThis.addEventListener("focus",function(){syncAcpEnabled().then(function(){checkPausePolicy();checkAgentAuthStatus();});checkProjectAgentSettings();});
-globalThis.addEventListener("pagehide",function(){clearInterval(authStatusTimer);clearInterval(pausePolicyTimer);clearInterval(projectAgentSettingsTimer);},{once:true});
 }
+if(typeof document!=="undefined"&&document&&typeof document.addEventListener==="function"){
+document.addEventListener("visibilitychange",handleDocumentVisibilityChange);
+}
+if(typeof globalThis.addEventListener==="function"){
+globalThis.addEventListener("focus",function(){
+if(typeof document!=="undefined"&&document&&document.visibilityState==="hidden")return;
+if(acpStartupEnabled&&expiryClock()!==signaledExpiryClock)signalInventory();
+resumeStartupRefreshOnVisible();
+if(authStatusTimer!==null||pausePolicyTimer!==null||projectAgentSettingsTimer!==null){
+syncAcpEnabled().then(function(){checkPausePolicy();checkAgentAuthStatus();});
+checkProjectAgentSettings();
+}
+});
+globalThis.addEventListener("pagehide",function(){
+clearStartupRefreshTimer();
+if(authStatusTimer!==null&&typeof clearInterval==="function")clearInterval(authStatusTimer);
+if(pausePolicyTimer!==null&&typeof clearInterval==="function")clearInterval(pausePolicyTimer);
+if(projectAgentSettingsTimer!==null&&typeof clearInterval==="function")clearInterval(projectAgentSettingsTimer);
+if(typeof document!=="undefined"&&document&&typeof document.removeEventListener==="function")document.removeEventListener("visibilitychange",handleDocumentVisibilityChange);
+},{once:true});
 }
 Object.defineProperty(globalThis,${JSON.stringify(BRIDGE_GLOBAL)},{value:bridge,writable:false,configurable:false,enumerable:false});
 

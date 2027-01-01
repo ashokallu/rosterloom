@@ -454,7 +454,7 @@ test('the host selection, not a prompt or role, decides the launcher and a refus
   const selection = harness.select(FAST, 'turn-revoked');
   selection.revoke('owner revoked');
   await assert.rejects(harness.adapter.createSession({ ...harness.sessionRequest(FAST, 'read-only'),
-    trustedHost: { selection } }), (error) => error.code === 'GROK_TRUSTED_HOST_LAUNCH_REFUSED' &&
+    trustedHost: { selection } }), (error) => error.code === 'ACP_TRUSTED_HOST_SELECTION_RETIRED' &&
     error.launchReason === 'selection-not-ready');
   assert.equal(harness.counts.confined, 1);
   assert.deepEqual(await fixture.log(), []);

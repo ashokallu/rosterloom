@@ -6,6 +6,7 @@ import { bwrapBoundaryIndex, bwrapGrammarOrNull } from "./host-bwrap-argv.mjs";
 // The installed native AGY ACP server, its confined probe, owner-triggered
 // Connect launch, and leased session transport.
 
+import { AsyncLocalStorage } from "node:async_hooks";
 import { createHash, randomBytes } from "node:crypto";
 import { execFile } from "node:child_process";
 import { chmod, lstat, mkdir, open, readFile, realpath, rm, stat } from "node:fs/promises";
@@ -45,6 +46,18 @@ const NO_PROXY = "localhost,127.0.0.1";
 // description, digests, and a bwrap isolation spawn. A 30s eligible-proof
 // window matches the other cached routes. Failures are never cached.
 const AGY_PROOF_TTL_MS = 30_000;
+
+// One model discovery asks for a fresh proof in the adapter, the host's catalog
+// route and the runtime, with no other work between them. The scope carries no
+// proof: it only tells a runtime that this operation already made it run one.
+const discoveryOperation = new AsyncLocalStorage();
+
+export function runAgyDiscoveryOperation(operation) {
+  const scope = { active: true };
+  return discoveryOperation.run(scope, async () => {
+    try { return await operation(); } finally { scope.active = false; }
+  });
+}
 // The egress proxy closes itself at this backstop even if release never runs.
 // Sessions last hours, so it must not cut a live lease (formerly 15 minutes).
 // Runtime sources used for local identity. The Cursor proxy carries the
@@ -573,6 +586,21 @@ export function createAgy111CandidateRuntime({ featureDir, coreDir, home = os.ho
     }
   }
 
+  // Later fresh requests in the same discovery accept the positive-proof window.
+  // The operation's own proof opened it, so it is never older than that, and a
+  // failed or expired check still runs again. Launches and descriptors do not
+  // come through here.
+  const provedOperations = new WeakSet();
+
+  async function verifyForOperation({ fresh = false } = {}) {
+    const scope = fresh ? discoveryOperation.getStore() : undefined;
+    if (!scope?.active) return verifyRuntime({ fresh });
+    if (provedOperations.has(scope)) return verifyRuntime();
+    const proof = await verifyRuntime({ fresh: true });
+    provedOperations.add(scope);
+    return proof;
+  }
+
   async function assertSystemServerCurrent(proof) {
     const candidate = await describeAgyCandidate({ home, env });
     const bwrap = await verifyBwrap(home, env);
@@ -711,7 +739,7 @@ export function createAgy111CandidateRuntime({ featureDir, coreDir, home = os.ho
   }
 
   async function listHostModels() {
-    const proof = await verifyRuntime({ fresh: true });
+    const proof = await verifyForOperation({ fresh: true });
     if (!proof.runtimeIdentityVerified || !proof.confinementVerified || !proof.cliPath) {
       throw new Error("Antigravity catalog refresh requires the verified system agy CLI");
     }
@@ -1132,7 +1160,7 @@ export function createAgy111CandidateRuntime({ featureDir, coreDir, home = os.ho
   }
   // The proof is cached, but the sign-in can change within its lifetime.
   async function observeRuntime(options) {
-    const proof = await verifyRuntime(options);
+    const proof = await verifyForOperation(options);
     return proof.runtimeIdentityVerified
       ? { ...proof, updateIdentity: await agyUpdateIdentity(proof, { home }),
         sandboxUpdateIdentity: await agyUpdateIdentity(proof, { home, scope: "sandbox" }) } : proof;

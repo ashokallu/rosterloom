@@ -1141,6 +1141,7 @@ export async function createAcpChildTaskRouter(options = {}) {
   const claudeRuntimes = [];
 
   let host;
+  let trustedHostRoutes = null;
   let createTrustedHostTransport, configureTrustedHostRoutes, configureHarnessTrustedHostRoute;
   let getClaudeRouteRefreshStage;
   let deepSeekRouteRefresh;
@@ -1749,7 +1750,7 @@ export async function createAcpChildTaskRouter(options = {}) {
             ...disabledCandidates[index], status: 'prerequisite-mismatch', reason: 'Qwen runtime could not be verified' };
         }
       },
-      async () => {
+      async (jobOptions = {}) => {
         const index = disabledCandidates.findIndex(row => row.kind === 'deepseek');
         try {
           const module = await import(pathToFileURL(path.join(featureDir, 'host-deepseek-runtime.mjs')).href);
@@ -1757,9 +1758,13 @@ export async function createAcpChildTaskRouter(options = {}) {
           deepSeekRuntimes.push(deepSeekRuntime);
           // Start passive route verification before adapter discovery so that
           // model selection and the closure walk can proceed independently.
-          waitForTrustedHostCheck('deepseek', 'startup', onStage =>
-            configureHarnessTrustedHostRoute('deepseek', deepSeekRuntime, { onStage }))
-            .catch(() => console.warn('DeepSeek trusted-host route refresh failed'));
+          // Cold retry defers route refresh until after model discovery so one
+          // explicit check runs a single trusted-host route refresh.
+          if (jobOptions?.configureTrustedHost !== false) {
+            waitForTrustedHostCheck('deepseek', 'startup', onStage =>
+              configureHarnessTrustedHostRoute('deepseek', deepSeekRuntime, { onStage }))
+              .catch(() => console.warn('DeepSeek trusted-host route refresh failed'));
+          }
         } catch (error) {
           if (error.code !== 'ENOENT' && index >= 0) disabledCandidates[index] = {
             ...disabledCandidates[index], status: 'prerequisite-mismatch', reason: 'DeepSeek runtime could not be verified' };
@@ -2044,7 +2049,7 @@ export async function createAcpChildTaskRouter(options = {}) {
     catch (error) { console.warn('ACP automatic plan approval is unavailable: ' + describe(error)); }
     // Every family adds its verified route to the same process-owned registry.
     // Registering a route makes it selectable; it does not grant host access.
-    const trustedHostRoutes = options.trustedHostRoutes ?? createTrustedHostRoutes();
+    trustedHostRoutes = options.trustedHostRoutes ?? createTrustedHostRoutes();
     const harnessRouteGenerations = new Map();
     const harnessRouteRefreshes = new Map();
     const harnessRouteRefreshFollowUps = createTrustedHostRouteRefreshFollowUps();
@@ -2840,16 +2845,43 @@ export async function createAcpChildTaskRouter(options = {}) {
   const checkedOpenCodeProjects = new Set();
   const pendingReadiness = new Set();
   const readinessSlot = (kind, root) => kind === 'opencode' ? JSON.stringify([kind, root]) : kind;
-  const startAgentFamily = async ({ job, kind }, targetProjectRoot = undefined, checkCandidate = false, checkModels = false) => {
+  async function configureStartupTrustedHostRoute(kind, targetProjectRoot = undefined) {
+    if (kind === 'codex-acp') {
+      try { await waitForTrustedHostCheck(kind, 'startup', onStage => configureTrustedHostRoutes({ onStage })); }
+      catch (error) { console.warn('ACP trusted-host route remains unavailable: ' + describe(error)); }
+    } else if (kind === 'deepseek') {
+      if (deepSeekRuntime !== null) {
+        try { await waitForTrustedHostCheck('deepseek', 'startup', onStage =>
+          configureHarnessTrustedHostRoute('deepseek', deepSeekRuntime, { onStage })); }
+        catch { console.warn('DeepSeek trusted-host route refresh failed'); }
+      }
+    } else {
+      const activeOpenCodeState = targetProjectRoot !== undefined
+        ? findOpenCodeState(targetProjectRoot)
+        : (startupOpenCodeState ?? findOpenCodeState(undefined));
+      const runtime = ({ 'qwen-code': qwenRuntime, vibe: vibeTrustedRuntime, mcode: mcodeRuntime,
+        mimo: mimoRuntime, 'grok-build': grokRuntime, 'claude-code': claudeRole === null ? null : claudeRuntime,
+        agy: agyRole === null ? null : agyRuntime,
+        opencode: activeOpenCodeState?.routes[0]?.runtime ?? activeOpenCodeState?.oauthRoutes[0]?.runtime,
+        muse: museRoute?.runtime,
+        pi: (piRoutes[0] ?? piApiKeyRoutes[0])?.runtime })[kind];
+      try { await waitForTrustedHostCheck(kind, 'startup', onStage =>
+        configureHarnessTrustedHostRoute(kind, runtime, { onStage })); }
+      catch (error) { console.warn(`${kind} trusted-host route remains unavailable: ${describe(error)}`); }
+    }
+  }
+  const startAgentFamily = async ({ job, kind }, targetProjectRoot = undefined, checkCandidate = false, checkModels = false,
+    { configureTrustedHost = true } = {}) => {
     const readinessRoot = targetProjectRoot === undefined ? options.projectRoot : targetProjectRoot;
     const runScoped = fn => targetProjectRoot === undefined ? fn() :
       openCodeProjectContextStorage.run({ hasProjectRoot: true, projectRoot: targetProjectRoot }, fn);
+    let deferredRefreshResult = null;
     try {
       if (startupDraining) return;
       startupTiming('family-begin', kind);
       if (checkCandidate) await reloadCandidate(kind);
       if (startupDraining) return;
-      await runScoped(job);
+      await runScoped(() => job({ configureTrustedHost }));
       startupTiming('family-runtime-settled', kind);
       if (!startupDraining) {
         if (kind !== 'vibe') {
@@ -2861,22 +2893,8 @@ export async function createAcpChildTaskRouter(options = {}) {
           disabledCandidates.find(row => row.kind === kind);
         if (candidate) host.updateAgentCandidate(candidate);
         if (!checkModels) startupRevision++;
-        if (kind === 'codex-acp') {
-          try { await waitForTrustedHostCheck(kind, 'startup', onStage => configureTrustedHostRoutes({ onStage })); }
-          catch (error) { console.warn('ACP trusted-host route remains unavailable: ' + describe(error)); }
-        } else if (kind !== 'deepseek') {
-          const activeOpenCodeState = targetProjectRoot !== undefined
-            ? findOpenCodeState(targetProjectRoot)
-            : (startupOpenCodeState ?? findOpenCodeState(undefined));
-          const runtime = ({ 'qwen-code': qwenRuntime, vibe: vibeTrustedRuntime, mcode: mcodeRuntime,
-            mimo: mimoRuntime, 'grok-build': grokRuntime, 'claude-code': claudeRole === null ? null : claudeRuntime,
-            agy: agyRole === null ? null : agyRuntime,
-            opencode: activeOpenCodeState?.routes[0]?.runtime ?? activeOpenCodeState?.oauthRoutes[0]?.runtime,
-            muse: museRoute?.runtime,
-            pi: (piRoutes[0] ?? piApiKeyRoutes[0])?.runtime })[kind];
-          try { await waitForTrustedHostCheck(kind, 'startup', onStage =>
-            configureHarnessTrustedHostRoute(kind, runtime, { onStage })); }
-          catch (error) { console.warn(`${kind} trusted-host route remains unavailable: ${describe(error)}`); }
+        if (configureTrustedHost && kind !== 'deepseek') {
+          await configureStartupTrustedHostRoute(kind, targetProjectRoot);
         }
         if (checkModels && !startupDraining && host.hasAgentAdapter(kind))
           await runScoped(() => checkStartupModels(kind, readinessRoot));
@@ -2894,11 +2912,12 @@ export async function createAcpChildTaskRouter(options = {}) {
       startupTiming('family-settled', kind); pendingFamilies.delete(kind); startupRevision++;
       if (!startupDraining && deferredAuthRechecks.delete(kind)) {
         try {
-          await (kind === 'grok-build' ? recheckGrokLogin({ kind }) : recheckMcodeLogin());
+          deferredRefreshResult = await (kind === 'grok-build' ? recheckGrokLogin({ kind }) : recheckMcodeLogin());
         } catch { console.warn('ACP auth refresh completed, but the agent recheck failed'); }
       }
       startAuthMaintenanceWhenReady();
     }
+    return deferredRefreshResult;
   };
   const startupJob = item => () => startAgentFamily(item, undefined, startupPacer !== null, startupPacer !== null);
   const agentRetries = new Map();
@@ -2954,6 +2973,23 @@ export async function createAcpChildTaskRouter(options = {}) {
       host.updateAgentCandidate(disabledCandidates[index]);
     }
   }
+  const trustedHostRouteSignature = routeKind => {
+    if (typeof trustedHostRoutes?.list !== 'function') return '';
+    return trustedHostRoutes.list()
+      .filter(route => route.kind === routeKind)
+      .map(route => `${route.routeId}:${route.launchReady === true ? '1' : '0'}:${route.runtimeDigest ?? ''}`)
+      .sort()
+      .join('|');
+  };
+  const trustedRouteMatchesRuntime = (routeKind, runtimeRevision) => {
+    if (!runtimeRevision || typeof trustedHostRoutes?.list !== 'function') return true;
+    const routes = trustedHostRoutes.list().filter(route => route.kind === routeKind && route.launchReady === true);
+    for (const route of routes) {
+      const descriptor = trustedHostRoutes.runtime?.(route.routeId, route.runtimeDigest);
+      if (descriptor?.runtimeRevision != null && descriptor.runtimeRevision !== runtimeRevision) return false;
+    }
+    return true;
+  };
   async function retryAgent(kind, projectRoot = undefined, { eligibilityCheck = false } = {}) {
     const item = rankedJobs.find(entry => entry.kind === kind);
     if (!item) return { ok: false, error: 'an exact configured ACP agent kind is required' };
@@ -2965,32 +3001,72 @@ export async function createAcpChildTaskRouter(options = {}) {
     if (agentRetries.has(retryKey)) return agentRetries.get(retryKey);
     if (pendingFamilies.has(kind)) return { ok: false, error: 'This agent is still starting; try again when its readiness check finishes' };
     const work = (async () => {
+      const hadAdapterBeforeRetry = host.hasAgentAdapter(kind);
+      const beforeRouteSig = trustedHostRouteSignature(kind);
+      let authRefreshedRoute = null;
       if (eligibilityCheck && authRefresh?.snapshot(kind)) {
-        await authRefresh.refresh(kind, { automatic: true, eligibilityCheck: true });
+        const authResult = await authRefresh.refresh(kind, { automatic: true, eligibilityCheck: true });
         if (startupDraining) return { ok: false, error: 'ACP host is shutting down' };
+        if (authResult?.ok === true && authResult.json?.routeReady === true &&
+            authResult.json?.agent?.kind === kind && host.hasAgentAdapter(kind)) {
+          startedKinds.add(kind);
+          authRefreshedRoute = authResult;
+        }
       }
+      let startedCold = !hadAdapterBeforeRetry;
       if (!host.hasAgentAdapter(kind)) {
+        startedCold = true;
         startedKinds.add(kind); pendingFamilies.add(kind);
         try { await reloadCandidate(kind); }
         catch (error) { pendingFamilies.delete(kind); throw error; }
-        await startAgentFamily(item, projectRoot);
+        // Defer pre-discovery trusted-host setup on cold retry so the explicit
+        // post-discovery refresh below performs a single route verification.
+        const coldDeferredRefresh = await startAgentFamily(item, projectRoot, false, false, { configureTrustedHost: false });
+        if (coldDeferredRefresh?.ok === true && coldDeferredRefresh.json?.agent?.kind === kind &&
+            host.hasAgentAdapter(kind)) {
+          authRefreshedRoute = coldDeferredRefresh;
+        }
       }
       if (startupDraining) return { ok: false, error: 'ACP host is shutting down' };
-      if (host.hasAgentAdapter(kind)) {
-        if (kind === 'pi') await refreshPiModels({ kind });
-        else if (kind === 'opencode') {
-          await refreshOpenCodeModels({ kind, ...(projectRoot === undefined ? {} : { projectRoot }) });
+      let refreshed = authRefreshedRoute;
+      if (refreshed === null && host.hasAgentAdapter(kind)) {
+        if (kind === 'pi') {
+          refreshed = await refreshPiModels({ kind });
+        } else if (kind === 'opencode') {
+          refreshed = await refreshOpenCodeModels({ kind, ...(projectRoot === undefined ? {} : { projectRoot }) });
         } else {
-          const refreshed = await host.refreshAgentModels({ kind });
+          refreshed = await host.refreshAgentModels({ kind });
           if (refreshed?.ok === true) await refreshTrustedHostRouteForKind(kind, projectRoot);
+          else if (startedCold) await configureStartupTrustedHostRoute(kind, projectRoot);
         }
       }
       const agentStates = projectRoot === undefined ? null : await readProjectAgentConfig(projectRoot);
       if (agentStates !== null && agentStates[kind] !== 'enabled')
         return { ok: false, error: 'This agent is disabled or paused in the project configuration' };
       const revision = startupRevision;
-      const runEligible = () => host.eligibleAgents({ kind, fresh: true,
-        ...(agentStates === null ? {} : { agentStates }) });
+      const afterRouteSig = trustedHostRouteSignature(kind);
+      const routeStateChanged = startedCold
+        ? (beforeRouteSig !== '' && afterRouteSig !== beforeRouteSig)
+        : (afterRouteSig !== beforeRouteSig);
+      const canReuseVerifiedRefresh = refreshed?.ok === true &&
+        refreshed.json?.agent?.kind === kind &&
+        !routeStateChanged &&
+        trustedRouteMatchesRuntime(kind, refreshed.json?.runtimeRevision) &&
+        typeof host.projectVerifiedAgentInventory === 'function';
+      const runEligible = async () => {
+        if (canReuseVerifiedRefresh) {
+          const projected = await host.projectVerifiedAgentInventory({
+            kind,
+            ...(agentStates === null ? {} : { agentStates }),
+            ...(kind === 'opencode' && projectRoot !== undefined ? { projectRoot } : {}),
+            expectedAgent: refreshed.json.agent,
+            expectedRuntimeRevision: refreshed.json.runtimeRevision,
+          });
+          if (projected !== null) return projected;
+        }
+        return host.eligibleAgents({ kind, fresh: true,
+          ...(agentStates === null ? {} : { agentStates }) });
+      };
       const effectiveRoot = projectRoot !== undefined ? projectRoot :
         (Object.hasOwn(options, 'projectRoot') ? options.projectRoot : undefined);
       // This explicit check ran the root's readiness; record it so linked-root
@@ -3377,7 +3453,9 @@ export async function createAcpChildTaskRouter(options = {}) {
         const runCheck = method => runWithOpenCodeProjectContext(method, params, () => host[method]({ kind: params.kind }));
         try { await reloadCandidate(params.kind); }
         catch { return { ok: false, error: 'Could not verify the installed ACP agent. Install or update it and retry.' }; }
-        const checked = await runCheck('checkProjectlessAgent');
+        const precheckMethod = typeof host.evaluateProjectlessAgent === 'function'
+          ? 'evaluateProjectlessAgent' : 'checkProjectlessAgent';
+        const checked = await runCheck(precheckMethod);
         if (!checked?.ok || checked.json?.evaluated?.eligible !== true) return checked;
 
         if (!host.hasAgentAdapter(params.kind)) {

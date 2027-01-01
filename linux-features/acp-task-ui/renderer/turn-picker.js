@@ -441,6 +441,8 @@ function acpTurnPickerFactory() {
   var compositeUnofferedAttempts = new Map();
   var inventorySuspended = false;
   var inventoryError = null;
+  var renderedInventorySignatures = typeof WeakMap === "function" ? new WeakMap() : new Map();
+  var deferredHiddenNodes = typeof WeakMap === "function" ? new WeakMap() : new Map();
   // The Desktop host spaces background launches across all council surfaces.
   var autoDiscoveryInFlight = 0;
   var autoDiscoveryQueue = [];
@@ -5245,13 +5247,15 @@ function acpTurnPickerFactory() {
   function watchHiddenPickers() {
     stopHiddenPickerWatch();
     // The document's own visibilitychange listener covers a hidden window.
-    if (!acpIsEnabled() || typeof document === "undefined" || document.visibilityState === "hidden") return;
+    if (typeof document === "undefined" || document.visibilityState === "hidden") return;
+    if (!acpIsEnabled() && !hasDeferredHiddenNodes()) return;
     var hidden = [];
     Array.from(taskDrafts.entries()).concat(homeNodes.size ? [[NEW_CHAT_DRAFT_KEY, drafts.get(NEW_CHAT_DRAFT_KEY)]] : [])
       .forEach(function (entry) {
-        if (!entry[1] || typeof entry[0] === "string" && !acpIsEnabled(entry[0])) return;
+        if (!entry[1]) return;
+        var chatEnabled = typeof entry[0] !== "string" || acpIsEnabled(entry[0]);
         entry[1].nodes.forEach(function (node) {
-          if (node.isConnected && !isNodeVisible(node)) hidden.push(node);
+          if (node.isConnected && !isNodeVisible(node) && (chatEnabled || deferredHiddenNodes.has(node))) hidden.push(node);
         });
       });
     if (!hidden.length) return;
@@ -5268,6 +5272,7 @@ function acpTurnPickerFactory() {
       if (typeof document !== "undefined" && document.visibilityState === "hidden") return;
       if (!hidden.some(isNodeVisible)) return;
       stopHiddenPickerWatch();
+      flushDeferredHiddenRenders();
       scheduleInventoryRefresh();
     }
     function onChange() {
@@ -5454,13 +5459,160 @@ function acpTurnPickerFactory() {
       return state && state.selected.has("pi") && Array.from(state.nodes).some(function (node) { return node.isConnected; });
     }) ? PI_INVENTORY_FRESH_MS : INVENTORY_FRESH_MS;
   }
-  function renderMountedCouncils() {
-    var keys = Array.from(taskDrafts.entries()).filter(function (entry) {
-      return Array.from(entry[1].nodes).some(function (node) { return node.isConnected; });
-    }).map(function (entry) { return entry[0]; });
+  function pickerExpiryBucket(expiry, now) {
+    if (!expiry || typeof expiry !== "object" || !expiry.expiresAt) return "";
+    var left = Date.parse(expiry.expiresAt) - now;
+    if (!Number.isFinite(left)) return "";
+    return left <= 0 ? "expired" : left <= 1800000 ? "soon" + Math.ceil(left / 60000) : "ok";
+  }
+  function pickerSemanticRow(item, now) {
+    if (!item || typeof item !== "object") return item;
+    var copy = Object.assign({}, item);
+    delete copy.catalogRefreshedAtMs;
+    delete copy.availableModelCatalogObservedAt;
+    if (copy.modelDiscovery && typeof copy.modelDiscovery === "object") {
+      var md = Object.assign({}, copy.modelDiscovery);
+      delete md.observedAt;
+      if (Number.isFinite(md.limitedUntilMs)) md.limitedExpired = now >= md.limitedUntilMs;
+      copy.modelDiscovery = md;
+    }
+    if (copy.credentialExpiry && typeof copy.credentialExpiry === "object") {
+      var ce = Object.assign({}, copy.credentialExpiry);
+      delete ce.observedAt;
+      ce.expiryBucket = pickerExpiryBucket(ce, now);
+      copy.credentialExpiry = ce;
+    }
+    if (copy.authRefresh && typeof copy.authRefresh === "object") {
+      var ar = Object.assign({}, copy.authRefresh);
+      delete ar.lastCheckedAt;
+      copy.authRefresh = ar;
+    }
+    return copy;
+  }
+  function pickerSortedEntries(value) {
+    if (!value || typeof value !== "object") return null;
+    return Object.keys(value).sort().map(function (k) { return [k, value[k]]; });
+  }
+  function pickerInventorySignatures(key, state, host) {
+    var now = Date.now();
+    var enabled = acpIsEnabled(key);
+    var scoped = !!(state && host && typeof host.agentInventoryForProject === "function");
+    var snapshot = scoped ? host.agentInventoryForProject(state.projectRoot) : null;
+    var eligible = scoped ? (snapshot && Array.isArray(snapshot.eligibleAgents) ? snapshot.eligibleAgents : []) :
+      (host && Array.isArray(host.eligibleAgents) ? host.eligibleAgents : []);
+    var all = scoped ? (snapshot && Array.isArray(snapshot.agents) ? snapshot.agents : []) :
+      (host && Array.isArray(host.agents) ? host.agents : []);
+    var startupPending = !!(host && (typeof host.acpStartupPendingForChat === "function" && typeof key === "string"
+      ? host.acpStartupPendingForChat(key) : host.acpStartupPending));
+    var startupTarget = host && (typeof host.acpStartupPendingTargetForChat === "function" && typeof key === "string"
+      ? host.acpStartupPendingTargetForChat(key) : host.acpStartupPendingTarget);
+    var chatIntent = host && typeof host.acpChatIntentForChat === "function" && typeof key === "string"
+      ? host.acpChatIntentForChat(key) : null;
+    var base = {
+      acpEnabled: enabled,
+      acpAppWideEnabled: host ? host.acpAppWideEnabled : undefined,
+      acpStartupPending: startupPending,
+      acpStartupPendingTarget: startupTarget,
+      acpStartupError: host && host.acpStartupError || null,
+      acpChatIntent: chatIntent,
+      projectRoot: state ? state.projectRoot : null,
+      ready: scoped ? !!(snapshot && snapshot.ready) : !!(host && host.agentInventoryReady),
+      initializing: scoped ? (!snapshot || snapshot.initializing === true) : !!(host && host.agentInventoryInitializing),
+      startupSettled: host && typeof host.agentInventoryStartupSettled === "boolean" ? host.agentInventoryStartupSettled : null,
+      pending: !!(host && host.agentInventoryPending),
+      inFlight: inventoryInFlight !== null,
+      unavailable: scoped ? (snapshot && snapshot.unavailableReason || null) : (host && host.unavailableReason || null),
+      inventoryError: inventoryError || null,
+      inventorySuspended: !!inventorySuspended,
+      agentStates: pickerSortedEntries(scoped ? (snapshot && snapshot.agentStates) : (host && host.agentStates)),
+      trustedHostRoutesRevision: null,
+      pausePolicyRevision: host && typeof host.pausePolicyRevision === "string" ? host.pausePolicyRevision : null,
+      supportsSteering: !!(host && host.supportsSteering),
+      supportsQueueing: !!(host && host.supportsQueueing),
+      dispatchCapabilities: host && host.dispatchCapabilities || null,
+      eligible: eligible.map(function (entry) { return entry && entry.kind ? { kind: entry.kind, label: entry.label, capabilities: entry.capabilities } : null; }),
+      rows: all.map(function (item) { return pickerSemanticRow(item, now); })
+    };
+    var withoutRoutes = JSON.stringify(base);
+    base.trustedHostRoutesRevision = host && Number.isSafeInteger(host.trustedHostRoutesRevision) ? host.trustedHostRoutesRevision : -1;
+    return { full: JSON.stringify(base), withoutRoutes: withoutRoutes };
+  }
+  function allMountedDraftEntries() {
+    var entries = Array.from(taskDrafts.entries()).filter(function (entry) {
+      return entry[1] && entry[1].nodes.size > 0;
+    });
     var home = drafts.get(NEW_CHAT_DRAFT_KEY);
-    if (home && Array.from(home.nodes).some(function (node) { return node.isConnected; })) keys.push(NEW_CHAT_DRAFT_KEY);
-    for (var key of keys) render(key);
+    if (home && home.nodes.size > 0) entries.push([NEW_CHAT_DRAFT_KEY, home]);
+    return entries;
+  }
+  function hasDeferredHiddenNodes() {
+    return allMountedDraftEntries().some(function (entry) {
+      return Array.from(entry[1].nodes).some(function (node) {
+        return node && node.isConnected && deferredHiddenNodes.has(node);
+      });
+    });
+  }
+  function flushDeferredHiddenRenders() {
+    if (typeof document !== "undefined" && document && document.visibilityState === "hidden") return;
+    var host = bridge();
+    var stillHiddenDeferred = false;
+    for (var entry of allMountedDraftEntries()) {
+      var key = entry[0], state = entry[1];
+      var nextSigs = null;
+      var renderedAny = false;
+      for (var node of Array.from(state.nodes)) {
+        if (!node || !node.isConnected) {
+          state.nodes.delete(node);
+          if (state.openByNode) state.openByNode.delete(node);
+          deferredHiddenNodes.delete(node);
+          renderedInventorySignatures.delete(node);
+          continue;
+        }
+        var reason = deferredHiddenNodes.get(node);
+        if (!isNodeVisible(node)) {
+          if (reason) stillHiddenDeferred = true;
+          continue;
+        }
+        if (nextSigs === null) nextSigs = pickerInventorySignatures(key, state, host);
+        var prevSigs = renderedInventorySignatures.get(node);
+        var sigChanged = !prevSigs || prevSigs.full !== nextSigs.full;
+        if (reason === "force" || sigChanged) {
+          deferredHiddenNodes.delete(node);
+          render(key, node);
+          renderedAny = true;
+        } else if (reason) {
+          deferredHiddenNodes.delete(node);
+        }
+      }
+      if (renderedAny && acpIsEnabled(key) && (state.initialDiscoveryPending || host && host.agentInventoryInitializing === true)) {
+        state.initialDiscoveryPending = host && host.agentInventoryInitializing === true;
+        refreshPendingModels(key);
+      }
+    }
+    if (stillHiddenDeferred) watchHiddenPickers();
+  }
+  function renderMountedCouncils() {
+    var entries = allMountedDraftEntries();
+    var deferredAny = false;
+    for (var entry of entries) {
+      var key = entry[0], state = entry[1];
+      for (var node of Array.from(state.nodes)) {
+        if (!node || !node.isConnected) {
+          state.nodes.delete(node);
+          if (state.openByNode) state.openByNode.delete(node);
+          deferredHiddenNodes.delete(node);
+          renderedInventorySignatures.delete(node);
+          continue;
+        }
+        if (!isNodeVisible(node)) {
+          deferredHiddenNodes.set(node, "force");
+          deferredAny = true;
+          continue;
+        }
+        render(key, node);
+      }
+    }
+    if (deferredAny) watchHiddenPickers();
   }
   function inventoryFailure(host) {
     if (typeof host.unavailableReason === "string" && host.unavailableReason) return host.unavailableReason;
@@ -8364,6 +8516,8 @@ function acpTurnPickerFactory() {
       return Promise.resolve(trustedHostRouteCache);
     }
     trustedHostRouteCache.attempted = true; trustedHostRouteCache.error = null;
+    var revisionAtStart = Number.isSafeInteger(host.trustedHostRoutesRevision) && host.trustedHostRoutesRevision >= 0
+      ? host.trustedHostRoutesRevision : -1;
     var timeout;
     var pending = Promise.race([
       Promise.resolve().then(function () { return host.trustedHostRoutes(refreshRequest || { refresh: false }); }),
@@ -8378,6 +8532,9 @@ function acpTurnPickerFactory() {
       trustedHostRouteCache.routes = result.routes.slice();
       trustedHostRouteCache.checkingAgents = Array.isArray(result.checkingAgents) ? result.checkingAgents : [];
       trustedHostRouteCache.launchReason = result.launchReason;
+      if (revisionAtStart >= 0) {
+        trustedHostRouteCache.observedRoutesRevision = Math.max(trustedHostRouteCache.observedRoutesRevision, revisionAtStart);
+      }
       trustedHostRouteCache.snapshotFailures = 0;
     }).catch(function (error) {
       // Keep the last verified snapshot visible on a transport failure. Send
@@ -10949,9 +11106,18 @@ function acpTurnPickerFactory() {
     activeRenderPickerToken = "";
     if (!acpIsEnabled(key)) {
       var offState = stateFor(key);
+      var offInventorySigs = pickerInventorySignatures(key, offState, bridge());
       for (var offNode of onlyNode ? [onlyNode] : offState.nodes) {
-        if (!offNode || !offNode.isConnected) { offState.nodes.delete(offNode); if (offState.openByNode) offState.openByNode.delete(offNode); }
-        else renderAcpOff(offNode, key);
+        if (!offNode || !offNode.isConnected) {
+          offState.nodes.delete(offNode);
+          if (offState.openByNode) offState.openByNode.delete(offNode);
+          deferredHiddenNodes.delete(offNode);
+          renderedInventorySignatures.delete(offNode);
+        } else {
+          renderAcpOff(offNode, key);
+          renderedInventorySignatures.set(offNode, offInventorySigs);
+          deferredHiddenNodes.delete(offNode);
+        }
       }
       return;
     }
@@ -10966,8 +11132,15 @@ function acpTurnPickerFactory() {
     restoreProjectWrites(state, catalog(state).rows);
     resolveTrustedHostRoutes(state);
     reconcileRoleSelectionNote(state);
+    var renderInventorySigs = pickerInventorySignatures(key, state, bridge());
     for (var node of onlyNode ? [onlyNode] : state.nodes) {
-    if (!node || !node.isConnected) { state.nodes.delete(node); if (state.openByNode) state.openByNode.delete(node); continue; }
+    if (!node || !node.isConnected) {
+      state.nodes.delete(node);
+      if (state.openByNode) state.openByNode.delete(node);
+      deferredHiddenNodes.delete(node);
+      renderedInventorySignatures.delete(node);
+      continue;
+    }
     activeRenderPickerToken = pickerScopeToken(node);
     var layout = normalizeCouncilLayout(councilLayout);
     var announcement = pendingLayoutAnnouncement;
@@ -15746,6 +15919,8 @@ function acpTurnPickerFactory() {
         if (restoreSwitchFocus) pendingLayoutFocusNode = null;
       }
     }
+    renderedInventorySignatures.set(node, renderInventorySigs);
+    deferredHiddenNodes.delete(node);
     }
     activeRenderPickerToken = "";
   }
@@ -17596,7 +17771,31 @@ function acpTurnPickerFactory() {
         trustedHostRouteCache.checkingAgents = [];
         trustedHostRouteCache.snapshotFailures = 0;
         trustedHostRouteCache.observedRoutesRevision = -1;
-        renderMountedCouncils(); scheduleInventoryRefresh(); return;
+        var offDeferredAny = false;
+        for (var offEntry of allMountedDraftEntries()) {
+          var offKey = offEntry[0], offDraft = offEntry[1];
+          var offNextSigs = pickerInventorySignatures(offKey, offDraft, startupHost);
+          for (var offNode of Array.from(offDraft.nodes)) {
+            if (!offNode || !offNode.isConnected) {
+              offDraft.nodes.delete(offNode);
+              if (offDraft.openByNode) offDraft.openByNode.delete(offNode);
+              deferredHiddenNodes.delete(offNode);
+              renderedInventorySignatures.delete(offNode);
+              continue;
+            }
+            var offPrevSigs = renderedInventorySignatures.get(offNode);
+            if (offPrevSigs && offPrevSigs.full === offNextSigs.full) continue;
+            if (!isNodeVisible(offNode)) {
+              deferredHiddenNodes.set(offNode, "inventory");
+              offDeferredAny = true;
+              continue;
+            }
+            render(offKey, offNode);
+          }
+        }
+        scheduleInventoryRefresh();
+        if (offDeferredAny) watchHiddenPickers();
+        return;
       }
       var host = bridge();
       recoverPreferenceReads(host);
@@ -17605,19 +17804,6 @@ function acpTurnPickerFactory() {
       var hasRoutesRevision = Number.isSafeInteger(routesRevision) && routesRevision >= 0;
       var newerRoutes = hasRoutesRevision && routesRevision > trustedHostRouteCache.observedRoutesRevision;
       var newerInventory = Number.isFinite(observedAt) && observedAt > trustedHostRouteCache.observedInventoryAt;
-      // Full inventories can arrive every second during startup with no
-      // change to the route registry. Refresh when the registry advances.
-      // Older bridges without a route revision get one readiness retry.
-      if (host && trustedHostRouteCache.attempted && (newerRoutes ||
-          !hasRoutesRevision && host.agentInventoryReady === true && newerInventory &&
-          trustedHostRouteCache.observedInventoryAt === 0)) {
-        if (newerRoutes) {
-          trustedHostRouteCache.observedRoutesRevision = routesRevision;
-          trustedHostRouteCache.snapshotFailures = 0;
-        }
-        if (newerInventory) trustedHostRouteCache.observedInventoryAt = observedAt;
-        refreshTrustedHostRoutes(true).then(renderMountedCouncils);
-      }
       // Only a new successful full inventory can recover a timed-out check.
       // Model-only events preserve that error and never restart its clock.
       if (host && host.agentInventoryReady === true && !inventoryFailure(host) &&
@@ -17627,30 +17813,74 @@ function acpTurnPickerFactory() {
         inventoryError = null;
         inventorySuspended = false;
       } else noteLoadedInventory();
+      // Full inventories can arrive every second during startup with no
+      // change to the route registry. Refresh when the registry advances.
+      // Older bridges without a route revision get one readiness retry.
+      var routeRefreshTriggered = false;
+      if (host && typeof host.trustedHostRoutes === "function" && trustedHostRouteCache.attempted && (newerRoutes ||
+          !hasRoutesRevision && host.agentInventoryReady === true && newerInventory &&
+          trustedHostRouteCache.observedInventoryAt === 0)) {
+        if (newerRoutes) {
+          trustedHostRouteCache.observedRoutesRevision = routesRevision;
+          trustedHostRouteCache.snapshotFailures = 0;
+        }
+        if (newerInventory) trustedHostRouteCache.observedInventoryAt = observedAt;
+        routeRefreshTriggered = true;
+        refreshTrustedHostRoutes(true).then(renderMountedCouncils);
+      }
       // Snapshot keys: render() updates the task draft's recency order.
       var keys = Array.from(taskDrafts.entries()).filter(function (entry) {
         return entry[1].nodes.size > 0;
       }).map(function (entry) { return entry[0]; });
       var home = drafts.get(NEW_CHAT_DRAFT_KEY);
       if (home && home.nodes.size > 0) keys.push(NEW_CHAT_DRAFT_KEY);
+      var deferredAny = false;
       for (var key of keys) {
-        render(key);
         var state = stateFor(key);
+        var nextSigs = pickerInventorySignatures(key, state, host);
+        var renderedKey = false;
+        for (var node of Array.from(state.nodes)) {
+          if (!node || !node.isConnected) {
+            state.nodes.delete(node);
+            if (state.openByNode) state.openByNode.delete(node);
+            deferredHiddenNodes.delete(node);
+            renderedInventorySignatures.delete(node);
+            continue;
+          }
+          var prevSigs = renderedInventorySignatures.get(node);
+          var unchanged = prevSigs && (routeRefreshTriggered
+            ? prevSigs.withoutRoutes === nextSigs.withoutRoutes
+            : prevSigs.full === nextSigs.full);
+          if (unchanged) continue;
+          if (!isNodeVisible(node)) {
+            deferredHiddenNodes.set(node, "inventory");
+            deferredAny = true;
+            continue;
+          }
+          render(key, node);
+          renderedKey = true;
+        }
         // Run deferred initial discovery exactly once. The flag is set only
         // by an initial refresh and cleared here or when that refresh lands
         // on a snapshot, so ordinary background inventory events (which never
         // set it) still cannot start model discovery on their own. The
         // deferred run uses the same scope and selection as panel open.
-        if (acpIsEnabled(key) && (state.initialDiscoveryPending || host && host.agentInventoryInitializing === true)) {
+        if ((renderedKey || state.initialDiscoveryPending && (!host || host.agentInventoryInitializing !== true)) &&
+            acpIsEnabled(key) && (state.initialDiscoveryPending || host && host.agentInventoryInitializing === true)) {
           state.initialDiscoveryPending = host && host.agentInventoryInitializing === true;
           refreshPendingModels(key);
         }
       }
       restoreStartupSelections();
       scheduleInventoryRefresh();
+      if (deferredAny) watchHiddenPickers();
     });
     document.addEventListener("visibilitychange", function () {
-      if (document.visibilityState !== "hidden") loadCouncilLayoutPreference(true);
+      if (document.visibilityState !== "hidden") {
+        loadCouncilLayoutPreference(true);
+        recoverPreferenceReads(bridge());
+        flushDeferredHiddenRenders();
+      }
       if (!acpIsEnabled()) return;
       if (document.visibilityState !== "hidden") for (var entry of Array.from(taskDrafts.entries()))
         if (acpIsEnabled(entry[0]) && Array.from(entry[1].nodes).some(function (node) { return isNodeVisible(node); })) refreshGrantStatus(entry[0], true);
@@ -17672,6 +17902,8 @@ function acpTurnPickerFactory() {
       }
     });
     globalThis.addEventListener("focus", function () {
+      recoverPreferenceReads(bridge());
+      flushDeferredHiddenRenders();
       refreshVisibleProjectConfigs();
       scheduleProjectConfigRefresh();
     });

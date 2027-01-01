@@ -1947,3 +1947,165 @@ test("readAutopilotMode keeps one tuple granted under two access modes or target
   assert.match((await read()).error, /did not confirm ACP Autopilot state/);
   assert.match((await read()).error, /did not confirm ACP Autopilot state/);
 });
+
+test("startup row waves back off once per unchanged wave, suppress duplicate signals, preserve errors and expiry, and pause while hidden with catch-up", async () => {
+  const RealDate = Date;
+  let nowMs = RealDate.parse("2026-06-01T12:00:00.000Z");
+  class FakeDate extends RealDate {
+    constructor(...args) { super(...(args.length ? args : [nowMs])); }
+    static now() { return nowMs; }
+  }
+  const timers = [];
+  const docListeners = new Map();
+  let signals = 0;
+  let pollCalls = 0;
+  const expiryAt = new RealDate(nowMs + 45 * 60000).toISOString();
+  const state = {
+    claudeReady: false,
+    deepseekReady: false,
+    unavailable: null,
+    routesRevision: 0,
+  };
+  const makeRow = (kind, label, ready) => ({
+    kind,
+    label,
+    eligible: ready,
+    status: ready ? "ready" : "startup-pending",
+    reason: ready ? null : "Checking " + label,
+    modelOptions: ready ? [{ id: kind + "-m1", label: kind + "-m1", effortOptions: [{ id: "high", label: "High" }] }] : [],
+    credentialExpiry: {
+      observedAt: new RealDate(nowMs).toISOString(),
+      expiresAt: expiryAt,
+      entries: [{ label: kind, expiresAt: expiryAt }],
+    },
+    capabilities: { readOnly: true },
+  });
+  const source = rendererBridgeSource({
+    requestAsset: "request-fixture.js",
+    requestExportName: "createHostRequest",
+    requestModuleId: "request-fixture-module",
+    requestChunkId: 0,
+    requireName: "__fixtureRequire",
+    initialEnabledForTests: true,
+    inventoryTimeoutMs: 60000,
+  });
+  const doc = {
+    visibilityState: "visible",
+    addEventListener(type, fn) {
+      if (!docListeners.has(type)) docListeners.set(type, []);
+      docListeners.get(type).push(fn);
+    },
+    removeEventListener(type, fn) {
+      const list = docListeners.get(type);
+      if (list) docListeners.set(type, list.filter((item) => item !== fn));
+    },
+    dispatchEvent(event) {
+      if (event && event.type === "codex-acp-inventory-change") signals += 1;
+      for (const fn of (docListeners.get(event?.type) || []).slice()) fn(event);
+      return true;
+    },
+  };
+  const sandbox = {
+    console: { warn() {}, error() {}, log() {} },
+    document: doc,
+    Date: FakeDate,
+    setTimeout(cb, ms) {
+      const timer = { cb, ms: Number(ms) || 0, cancelled: false };
+      timers.push(timer);
+      return timer;
+    },
+    clearTimeout(timer) { if (timer) timer.cancelled = true; },
+    Event: class Event { constructor(type) { this.type = type; } },
+  };
+  sandbox.globalThis = sandbox;
+  sandbox.__fixtureRequire = () => ({
+    createHostRequest: (_route, { params }) => {
+      pollCalls += 1;
+      if (state.unavailable) return Promise.resolve({ ok: false, error: state.unavailable });
+      const claude = makeRow("claude-code", "Claude Code", state.claudeReady);
+      const deepseek = makeRow("deepseek", "DeepSeek", state.deepseekReady);
+      const startupPending = !state.claudeReady || !state.deepseekReady;
+      if (params && params.kind) {
+        const row = params.kind === "claude-code" ? claude : deepseek;
+        return Promise.resolve({
+          ok: true,
+          json: {
+            agents: [row],
+            eligibleAgents: row.eligible ? [{ kind: row.kind, label: row.label, capabilities: row.capabilities }] : [],
+            startupPending,
+            trustedHostRoutesRevision: state.routesRevision,
+          },
+        });
+      }
+      const all = [claude, deepseek];
+      return Promise.resolve({
+        ok: true,
+        json: {
+          agents: all,
+          eligibleAgents: all.filter((r) => r.eligible).map((r) => ({ kind: r.kind, label: r.label, capabilities: r.capabilities })),
+          startupPending,
+          trustedHostRoutesRevision: state.routesRevision,
+        },
+      });
+    },
+  });
+  sandbox.__fixtureRequire.e = () => Promise.resolve();
+  vm.runInNewContext(source, sandbox);
+  const bridge = sandbox.__codexLinuxAcpTaskUiBridge;
+  const settle = async () => { for (let i = 0; i < 8; i += 1) await new Promise((r) => setImmediate(r)); };
+  await settle();
+
+  const activeTimer = () => timers.findLast((t) => !t.cancelled && [1000, 2000, 5000].includes(t.ms));
+  const fireNext = async () => {
+    const t = activeTimer();
+    assert.ok(t, "expected active startup timer");
+    t.cancelled = true;
+    nowMs += t.ms;
+    t.cb();
+    await settle();
+    return t.ms;
+  };
+
+  assert.equal(signals, 1, "initial startup snapshot signals once");
+  assert.equal(await fireNext(), 1000, "first wave runs at 1000ms");
+  assert.equal(signals, 1, "unchanged 2-row wave emits zero extra signals");
+  assert.equal(await fireNext(), 2000, "2-row unchanged wave backs off once to 2000ms (not straight to 5000ms)");
+  assert.equal(signals, 1, "second unchanged wave emits zero extra signals");
+  assert.equal(await fireNext(), 5000, "third unchanged wave backs off to 5000ms");
+  assert.equal(signals, 1);
+
+  // One family settles while the other stays pending -> signals once and resets backoff to 1000ms.
+  state.claudeReady = true;
+  assert.equal(await fireNext(), 5000);
+  assert.equal(signals, 2, "settling one family signals once");
+  assert.equal(activeTimer()?.ms, 1000, "real change resets startup delay to 1000ms");
+
+  // Hidden document cancels startup timer and skips polls until visibility returns.
+  doc.visibilityState = "hidden";
+  doc.dispatchEvent(new sandbox.Event("visibilitychange"));
+  await settle();
+  assert.equal(activeTimer(), undefined, "hidden document clears startup timer");
+  const pollsBeforeReturn = pollCalls;
+  state.deepseekReady = true;
+  assert.equal(pollCalls, pollsBeforeReturn, "no polls occur while hidden");
+
+  doc.visibilityState = "visible";
+  doc.dispatchEvent(new sandbox.Event("visibilitychange"));
+  await settle();
+  assert.ok(pollCalls > pollsBeforeReturn, "visibility return runs catch-up poll immediately");
+  assert.equal(bridge.agentInventoryInitializing, false, "catch-up settles remaining pending family");
+  assert.equal(signals, 3, "settling remaining family signals once");
+
+  // Duplicate unavailable errors do not emit repeated signals; recovery does.
+  state.unavailable = "host temporarily unreachable";
+  await bridge.refreshEligibleAgents({ force: true });
+  await settle();
+  assert.equal(signals, 4, "first unavailable error signals once");
+  await bridge.refreshEligibleAgents({ force: true });
+  await settle();
+  assert.equal(signals, 4, "identical repeated unavailable error emits no extra signal");
+  state.unavailable = null;
+  await bridge.refreshEligibleAgents({ force: true });
+  await settle();
+  assert.equal(signals, 5, "recovering from unavailable error signals once");
+});

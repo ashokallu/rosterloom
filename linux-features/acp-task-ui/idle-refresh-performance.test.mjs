@@ -21,6 +21,7 @@ const require = createRequire(import.meta.url);
 const { acpTaskInlineFactory, acpTurnPickerFactory, acpTaskUiFactory } = require('./patch.js');
 const { acpCouncilActivityViewFactory } = require('./renderer/council-activity-view.js');
 const { rendererBridgeSource } = require('./host-renderer-bridge.js');
+const { ROUTES } = require('./host-main-bridge.js');
 
 async function makeStoreDir(t) {
   const root = await fsp.mkdtemp(path.join(os.tmpdir(), 'acp-idle-perf-'));
@@ -934,4 +935,833 @@ test('turn-picker polls project config at 10s, deduplicates shared projectRoot, 
   for (let i = 0; i < 5; i += 1) moCb([]);
   await settle();
   assert.ok(checkVisCalls - visChecksBeforeBurst <= 2, 'burst ancestor mutations coalesce into one microtask visibility scan');
+});
+
+test('startup polling backs off unchanged pending inventories, skips redundant cross-chat picker rebuilds, preserves changes, expiry, and revisions, and pauses while hidden with catch-up', async () => {
+  const RealDate = Date;
+  let nowMs = RealDate.parse('2026-06-01T12:00:00.000Z');
+  class FakeDate extends RealDate {
+    constructor(...args) { super(...(args.length ? args : [nowMs])); }
+    static now() { return nowMs; }
+  }
+
+  const timeouts = new Map();
+  let nextTimerId = 1;
+  const docListeners = new Map();
+  const winListeners = new Map();
+  const mutationCallbacks = [];
+  let inventoryChangeEvents = 0;
+  let eligibleAgentCalls = 0;
+  let trustedRouteCalls = 0;
+
+  class TrackedNode {
+    constructor(tag, doc, visible = true) {
+      this.tagName = tag.toUpperCase();
+      this.nodeType = 1;
+      this.ownerDocument = doc;
+      this.children = [];
+      this.parentNode = null;
+      this.isConnected = true;
+      this._visible = visible;
+      this.replaceChildrenCount = 0;
+      this.attributes = Object.create(null);
+      this.style = { setProperty(k, v) { this[k] = String(v); }, removeProperty(k) { delete this[k]; } };
+      this.className = '';
+      this._text = '';
+      this.open = false;
+      this.hidden = false;
+      this.disabled = false;
+      this.checked = false;
+      this.value = '';
+      this.scrollTop = 0;
+      this.listeners = new Map();
+      this.classList = {
+        contains: (cls) => this.className.split(/\s+/).includes(cls),
+        add: () => {},
+        remove: () => {},
+        toggle: () => {},
+      };
+    }
+    get textContent() { return this._text || this.children.map((c) => c.textContent || '').join(''); }
+    set textContent(v) { this._text = String(v); this.children = []; }
+    setAttribute(k, v) { this.attributes[k] = String(v); }
+    getAttribute(k) { return Object.hasOwn(this.attributes, k) ? this.attributes[k] : null; }
+    hasAttribute(k) { return Object.hasOwn(this.attributes, k); }
+    removeAttribute(k) { delete this.attributes[k]; }
+    appendChild(c) {
+      if (c && c.nodeType === 11) {
+        const items = c.children.splice(0);
+        for (const item of items) this.appendChild(item);
+        return c;
+      }
+      if (c && typeof c === 'object') { c.parentNode = this; this.children.push(c); }
+      return c;
+    }
+    append(...items) { for (const i of items) this.appendChild(i); }
+    insertBefore(c, ref) {
+      if (c && typeof c === 'object') {
+        const existing = this.children.indexOf(c);
+        if (existing >= 0) this.children.splice(existing, 1);
+        const idx = ref ? this.children.indexOf(ref) : -1;
+        c.parentNode = this;
+        if (idx >= 0) this.children.splice(idx, 0, c);
+        else this.children.push(c);
+      }
+      return c;
+    }
+    removeChild(c) {
+      const idx = this.children.indexOf(c);
+      if (idx >= 0) this.children.splice(idx, 1);
+      if (c) c.parentNode = null;
+      return c;
+    }
+    contains(node) {
+      let cur = node;
+      while (cur) { if (cur === this) return true; cur = cur.parentNode; }
+      return false;
+    }
+    replaceChildren(...items) {
+      this.replaceChildrenCount += 1;
+      this.children = [];
+      for (const i of items) this.appendChild(i);
+    }
+    remove() {
+      if (this.parentNode) {
+        const idx = this.parentNode.children.indexOf(this);
+        if (idx >= 0) this.parentNode.children.splice(idx, 1);
+        this.parentNode = null;
+      }
+      this.isConnected = false;
+    }
+    addEventListener(type, fn) { if (!this.listeners.has(type)) this.listeners.set(type, []); this.listeners.get(type).push(fn); }
+    removeEventListener() {}
+    focus() { this.ownerDocument.activeElement = this; }
+    checkVisibility() { return this._visible; }
+    querySelector(sel) { return this.querySelectorAll(sel)[0] || null; }
+    querySelectorAll(sel) {
+      const out = [];
+      const parts = sel.split(',').map((s) => s.trim());
+      const matches = (c) => parts.some((p) => {
+        if (/^[a-z]+$/i.test(p)) return c.tagName === p.toUpperCase();
+        const attr = /^\[([^\]=]+)(?:="([^"]*)")?\]$/.exec(p);
+        if (attr) return c.hasAttribute?.(attr[1]) && (attr[2] === undefined || c.getAttribute(attr[1]) === attr[2]);
+        return false;
+      });
+      const walk = (n) => {
+        for (const c of n.children || []) {
+          if (matches(c)) out.push(c);
+          walk(c);
+        }
+      };
+      walk(this);
+      return out;
+    }
+  }
+
+  const doc = {
+    visibilityState: 'visible',
+    activeElement: null,
+    head: null,
+    body: null,
+    createElement(tag) { return new TrackedNode(tag, doc, true); },
+    createTextNode(t) { return { nodeType: 3, textContent: String(t) }; },
+    createDocumentFragment() { return { nodeType: 11, children: [], appendChild(c) { this.children.push(c); return c; } }; },
+    addEventListener(type, fn) {
+      if (!docListeners.has(type)) docListeners.set(type, []);
+      docListeners.get(type).push(fn);
+    },
+    removeEventListener(type, fn) {
+      const list = docListeners.get(type);
+      if (list) docListeners.set(type, list.filter((item) => item !== fn));
+    },
+    dispatchEvent(event) {
+      if (event && event.type === 'codex-acp-inventory-change') inventoryChangeEvents += 1;
+      for (const fn of (docListeners.get(event?.type) || []).slice()) fn(event);
+      return true;
+    },
+    querySelectorAll() { return []; },
+  };
+  doc.head = new TrackedNode('head', doc, true);
+  doc.body = new TrackedNode('body', doc, true);
+
+  const grokExpiryAt = new RealDate(nowMs + 45 * 60000).toISOString();
+  const state = {
+    startupPending: true,
+    trustedHostRoutesRevision: 0,
+    pausePolicyRevision: 'a'.repeat(64),
+    claudeStatus: 'startup-pending',
+    claudeEligible: false,
+    claudeModelId: null,
+    grokPause: { state: 'none', scope: 'none' },
+    grokEligible: true,
+  };
+
+  function currentInventoryJson() {
+    const claudeRow = {
+      kind: 'claude-code',
+      label: 'Claude Code',
+      eligible: state.claudeEligible,
+      status: state.claudeStatus,
+      reason: state.claudeEligible ? null : 'Checking Claude Code',
+      modelOptions: state.claudeModelId
+        ? [{ id: state.claudeModelId, label: state.claudeModelId, effortOptions: [{ id: 'high', label: 'High' }] }]
+        : [],
+      modelDiscovery: { source: 'acp-session-config', observedAt: new RealDate(nowMs).toISOString() },
+      availableModelCatalogObservedAt: new RealDate(nowMs).toISOString(),
+      catalogRevision: state.claudeEligible ? '1'.repeat(64) : null,
+      runtimeRevision: state.claudeEligible ? '2'.repeat(64) : null,
+      capabilities: { readOnly: true },
+    };
+    const grokRow = {
+      kind: 'grok-build',
+      label: 'Grok',
+      eligible: state.grokEligible,
+      status: state.grokEligible ? 'ready' : 'paused',
+      pausePolicy: state.grokPause,
+      modelOptions: [{ id: 'grok-fast', label: 'Grok Fast', effortOptions: [{ id: 'medium', label: 'Medium' }] }],
+      catalogRevision: '3'.repeat(64),
+      runtimeRevision: '4'.repeat(64),
+      credentialExpiry: {
+        file: '/tmp/grok-auth.json',
+        reauth: 'grok login',
+        observedAt: new RealDate(nowMs).toISOString(),
+        expiresAt: grokExpiryAt,
+        entries: [{ label: 'grok', expiresAt: grokExpiryAt }],
+      },
+      authRefresh: {
+        supported: true,
+        automatic: true,
+        status: 'current',
+        lastCheckedAt: new RealDate(nowMs).toISOString(),
+      },
+      capabilities: { readOnly: true },
+    };
+    const agents = [claudeRow, grokRow];
+    const eligibleAgents = agents
+      .filter((a) => a.eligible)
+      .map((a) => ({ kind: a.kind, label: a.label, capabilities: a.capabilities }));
+    return {
+      ok: true,
+      json: {
+        startupReadinessManaged: true,
+        startupPending: state.startupPending,
+        trustedHostRoutesRevision: state.trustedHostRoutesRevision,
+        pausePolicyRevision: state.pausePolicyRevision,
+        agentStates: { 'claude-code': 'enabled', 'grok-build': 'enabled' },
+        agents,
+        eligibleAgents,
+      },
+    };
+  }
+
+  const sandbox = {
+    window: null,
+    globalThis: null,
+    document: doc,
+    Event: class Event { constructor(type) { this.type = type; } },
+    CustomEvent: class CustomEvent { constructor(type, init) { this.type = type; this.detail = init?.detail; } },
+    MutationObserver: class {
+      constructor(cb) { mutationCallbacks.push(cb); }
+      observe() {}
+      disconnect() {}
+    },
+    setTimeout(cb, delay) {
+      const id = nextTimerId++;
+      timeouts.set(id, { id, cb, delay: Number(delay) || 0, cancelled: false });
+      return id;
+    },
+    clearTimeout(id) {
+      const t = timeouts.get(id);
+      if (t) t.cancelled = true;
+      timeouts.delete(id);
+    },
+    setInterval() { return { unref() {} }; },
+    clearInterval() {},
+    queueMicrotask: (fn) => queueMicrotask(fn),
+    addEventListener(type, fn) {
+      if (!winListeners.has(type)) winListeners.set(type, []);
+      winListeners.get(type).push(fn);
+    },
+    removeEventListener(type, fn) {
+      const list = winListeners.get(type);
+      if (list) winListeners.set(type, list.filter((item) => item !== fn));
+    },
+    getComputedStyle() { return { display: 'block', visibility: 'visible', contentVisibility: 'visible' }; },
+    __fixtureRequire(id) {
+      assert.equal(id, 'request-fixture-module');
+      return {
+        createHostRequest(route, { params }) {
+          if (route === ROUTES.eligibleAgents) {
+            if (params?.pausePolicyOnly) return Promise.resolve({ ok: true, json: { pausePolicyRevision: state.pausePolicyRevision } });
+            if (params?.projectAgentSettingsOnly) return Promise.resolve({ ok: true, json: { agentStates: { 'claude-code': 'enabled', 'grok-build': 'enabled' } } });
+            eligibleAgentCalls += 1;
+            return Promise.resolve(currentInventoryJson());
+          }
+          if (route === ROUTES.trustedHostRoutes) {
+            trustedRouteCalls += 1;
+            return Promise.resolve({
+              ok: true,
+              json: { revision: state.trustedHostRoutesRevision, launchState: 'ready', launchReason: 'ready', routes: [] },
+            });
+          }
+          if (route === ROUTES.acpStartupStatus) return Promise.resolve({ ok: true, json: { enabled: true, defaultEnabled: true, revision: 1 } });
+          if (route === ROUTES.projectCouncilPresence) return Promise.resolve({ ok: true, json: { present: false } });
+          if (route === ROUTES.readAcpCouncilLayout) return Promise.resolve({ ok: true, json: { layout: 'classic', source: 'default' } });
+          if (route === ROUTES.readModelWaitPreferences) return Promise.resolve({ ok: true, json: { models: [] } });
+          if (route === ROUTES.readAutoCompactPreferences) return Promise.resolve({ ok: true, json: { decisions: [] } });
+          if (route === ROUTES.list && params?.grantOnly) {
+            return Promise.resolve({
+              ok: true,
+              json: { threadId: params.conversationId, state: 'none', observedAt: new RealDate(nowMs).toISOString(), agents: [] },
+            });
+          }
+          if (route === ROUTES.readPlanAutoApproval) {
+            return Promise.resolve({
+              ok: true,
+              json: {
+                conversationId: params.conversationId,
+                enabled: false,
+                available: true,
+                revision: '00000000-0000-4000-8000-000000000001',
+              },
+            });
+          }
+          if (route === ROUTES.loadCouncilDefaults) return Promise.resolve({ ok: true, json: { defaults: [], warnings: [] } });
+          if (route === ROUTES.projectCouncilFavourite) return Promise.resolve({ ok: true, json: { favourite: null } });
+          return Promise.resolve({ ok: true, json: {} });
+        },
+      };
+    },
+    URL,
+    Date: FakeDate,
+    Map,
+    WeakMap,
+    Set,
+    Promise,
+    JSON,
+    Object,
+    Array,
+    Math,
+    Number,
+    String,
+    Boolean,
+    RegExp,
+    Error,
+    console,
+  };
+  sandbox.__fixtureRequire.e = () => Promise.resolve();
+  sandbox.window = sandbox;
+  sandbox.globalThis = sandbox;
+  doc.defaultView = sandbox;
+
+  const bridgeSource = rendererBridgeSource({
+    requestAsset: 'request-fixture.js',
+    requestExportName: 'createHostRequest',
+    requestModuleId: 'request-fixture-module',
+    requestChunkId: 0,
+    requireName: '__fixtureRequire',
+    initialEnabledForTests: true,
+    inventoryTimeoutMs: 60000,
+  });
+  vm.runInNewContext(bridgeSource, sandbox);
+  const bridge = sandbox.__codexLinuxAcpTaskUiBridge;
+  const picker = vm.runInNewContext(`(${acpTurnPickerFactory.toString()})()`, sandbox);
+  const settle = async () => { for (let i = 0; i < 10; i += 1) await new Promise((r) => setImmediate(r)); };
+
+  const mountA = new TrackedNode('div', doc, true);
+  const mountB = new TrackedNode('div', doc, true);
+  const mountHidden = new TrackedNode('div', doc, false);
+  doc.body.appendChild(mountA);
+  doc.body.appendChild(mountB);
+  doc.body.appendChild(mountHidden);
+
+  bridge.setAgentProjectRoot('/shared-proj');
+  picker.Entry({ jsx: (_, props) => props, taskId: 'chat-startup-a', projectRoot: '/shared-proj', submitKey() {} }).ref(mountA);
+  picker.Entry({ jsx: (_, props) => props, taskId: 'chat-startup-b', projectRoot: '/shared-proj', submitKey() {} }).ref(mountB);
+  picker.Entry({ jsx: (_, props) => props, taskId: 'chat-startup-hidden', projectRoot: '/shared-proj', submitKey() {} }).ref(mountHidden);
+  await settle();
+
+  const findStartupTimer = () => [...timeouts.values()].find((t) => !t.cancelled && [1000, 2000, 5000].includes(t.delay));
+  const fireStartupTimer = async () => {
+    const timer = findStartupTimer();
+    assert.ok(timer, 'expected an active startup refresh timer');
+    timeouts.delete(timer.id);
+    nowMs += timer.delay;
+    timer.cb();
+    await settle();
+    return timer.delay;
+  };
+
+  // Baseline after initial pending inventory has rendered once on each mounted chat.
+  const eventsAfterInit = inventoryChangeEvents;
+  const observedAfterInit = bridge.agentInventoryObservedAtMs;
+  const rebuildsA0 = mountA.replaceChildrenCount;
+  const rebuildsB0 = mountB.replaceChildrenCount;
+  const rebuildsHidden0 = mountHidden.replaceChildrenCount;
+  assert.equal(bridge.agentInventoryInitializing, true);
+  assert.equal(bridge.agentInventoryStartupSettled, false);
+
+  // Feed 20 identical pending inventories (with advancing observation timestamps).
+  const delays = [];
+  for (let i = 0; i < 20; i += 1) {
+    delays.push(await fireStartupTimer());
+  }
+  assert.equal(delays[0], 1000, 'first startup poll runs at 1000ms');
+  assert.equal(delays[1], 2000, 'first unchanged startup poll backs off to 2000ms');
+  assert.equal(delays[2], 5000, 'second unchanged startup poll backs off to 5000ms');
+  assert.ok(delays.slice(2).every((d) => d === 5000), 'subsequent unchanged polls cap at 5000ms');
+  assert.equal(inventoryChangeEvents - eventsAfterInit, 0, '20 identical pending inventories emit zero extra inventory-change signals');
+  assert.equal(mountA.replaceChildrenCount - rebuildsA0, 0, 'chat A skips redundant rebuilds on unchanged pending inventories');
+  assert.equal(mountB.replaceChildrenCount - rebuildsB0, 0, 'chat B skips redundant rebuilds on unchanged pending inventories');
+  assert.equal(mountHidden.replaceChildrenCount - rebuildsHidden0, 0, 'hidden chat skips rebuilds on unchanged pending inventories');
+  assert.ok(bridge.agentInventoryObservedAtMs > observedAfterInit, 'freshness timestamp still advances on unchanged full inventory');
+  assert.equal(bridge.agentInventoryInitializing, true, 'pending state stays preserved');
+
+  // 1) A real row change renders visible chats once, leaves hidden chat unrendered, and resets backoff to 1000ms.
+  state.claudeStatus = 'ready';
+  state.claudeEligible = true;
+  state.claudeModelId = 'claude-ready-1';
+  const evBeforeRow = inventoryChangeEvents;
+  const aBeforeRow = mountA.replaceChildrenCount;
+  const bBeforeRow = mountB.replaceChildrenCount;
+  const hBeforeRow = mountHidden.replaceChildrenCount;
+  await fireStartupTimer();
+  assert.equal(inventoryChangeEvents - evBeforeRow, 1, 'real row change signals once');
+  assert.equal(mountA.replaceChildrenCount - aBeforeRow, 1, 'chat A renders real row change once');
+  assert.equal(mountB.replaceChildrenCount - bBeforeRow, 1, 'chat B renders real row change once');
+  assert.equal(mountHidden.replaceChildrenCount - hBeforeRow, 0, 'hidden chat defers real row change while hidden');
+  assert.equal(findStartupTimer()?.delay, 1000, 'real row change resets startup backoff to 1000ms');
+
+  // 2) Credential-expiry threshold transition (clock passes expiresAt with same expiresAt string) renders once and resets backoff.
+  await fireStartupTimer(); // unchanged -> backs off to 2000ms
+  assert.equal(findStartupTimer()?.delay, 2000);
+  nowMs = RealDate.parse(grokExpiryAt) + 1000;
+  const evBeforeExpiry = inventoryChangeEvents;
+  const aBeforeExpiry = mountA.replaceChildrenCount;
+  const bBeforeExpiry = mountB.replaceChildrenCount;
+  await fireStartupTimer();
+  assert.equal(inventoryChangeEvents - evBeforeExpiry, 1, 'credential expiry transition signals once');
+  assert.equal(mountA.replaceChildrenCount - aBeforeExpiry, 1, 'chat A renders expiry transition once');
+  assert.equal(mountB.replaceChildrenCount - bBeforeExpiry, 1, 'chat B renders expiry transition once');
+  assert.equal(findStartupTimer()?.delay, 1000, 'expiry transition resets startup backoff to 1000ms');
+
+  // 3) Route revision increment renders visible chats once and resets backoff.
+  await fireStartupTimer(); // unchanged -> backs off to 2000ms
+  assert.equal(findStartupTimer()?.delay, 2000);
+  state.trustedHostRoutesRevision = 1;
+  const evBeforeRoute = inventoryChangeEvents;
+  const aBeforeRoute = mountA.replaceChildrenCount;
+  const bBeforeRoute = mountB.replaceChildrenCount;
+  const routeCallsBefore = trustedRouteCalls;
+  await fireStartupTimer();
+  assert.equal(inventoryChangeEvents - evBeforeRoute, 1, 'route revision bump signals once');
+  assert.ok(trustedRouteCalls > routeCallsBefore, 'route revision bump refreshes trusted host routes');
+  assert.equal(mountA.replaceChildrenCount - aBeforeRoute, 1, 'chat A renders route revision once');
+  assert.equal(mountB.replaceChildrenCount - bBeforeRoute, 1, 'chat B renders route revision once');
+  assert.equal(findStartupTimer()?.delay, 1000, 'route revision bump resets startup backoff to 1000ms');
+
+  // 4) Pause policy revision change renders visible chats once.
+  state.pausePolicyRevision = 'b'.repeat(64);
+  state.grokPause = { state: 'paused', scope: 'all' };
+  state.grokEligible = false;
+  const evBeforePause = inventoryChangeEvents;
+  const aBeforePause = mountA.replaceChildrenCount;
+  const bBeforePause = mountB.replaceChildrenCount;
+  await fireStartupTimer();
+  assert.equal(inventoryChangeEvents - evBeforePause, 1, 'pause policy change signals once');
+  assert.equal(mountA.replaceChildrenCount - aBeforePause, 1, 'chat A renders pause change once');
+  assert.equal(mountB.replaceChildrenCount - bBeforePause, 1, 'chat B renders pause change once');
+
+  // 5) Hiding the window pauses startup polling completely; focus/visibility catches up once.
+  doc.visibilityState = 'hidden';
+  doc.dispatchEvent(new sandbox.Event('visibilitychange'));
+  await settle();
+  assert.equal(findStartupTimer(), undefined, 'hidden document cancels active startup refresh timer');
+  const pollsWhileHiddenStart = eligibleAgentCalls;
+  state.startupPending = false;
+  state.claudeModelId = 'claude-settled';
+  assert.equal(eligibleAgentCalls, pollsWhileHiddenStart, 'hidden window performs zero startup polls');
+
+  const evBeforeFocus = inventoryChangeEvents;
+  const aBeforeFocus = mountA.replaceChildrenCount;
+  const bBeforeFocus = mountB.replaceChildrenCount;
+  const hBeforeFocus = mountHidden.replaceChildrenCount;
+  doc.visibilityState = 'visible';
+  for (const fn of (winListeners.get('focus') || []).slice()) fn();
+  await settle();
+  assert.equal(eligibleAgentCalls, pollsWhileHiddenStart + 1, 'returning focus runs one catch-up poll');
+  assert.equal(inventoryChangeEvents - evBeforeFocus, 1, 'catch-up poll signals settled inventory once');
+  assert.equal(bridge.agentInventoryInitializing, false, 'catch-up poll observes settled startup');
+  assert.equal(bridge.agentInventoryStartupSettled, true);
+  assert.equal(bridge.agents.find((r) => r.kind === 'claude-code')?.modelOptions?.[0]?.id, 'claude-settled');
+  assert.ok(mountA.replaceChildrenCount > aBeforeFocus, 'chat A catches up on focus');
+  assert.ok(mountB.replaceChildrenCount > bBeforeFocus, 'chat B catches up on focus');
+  assert.equal(mountHidden.replaceChildrenCount - hBeforeFocus, 0, 'still-hidden chat stays unrendered on window focus');
+  // A follow-up visibilitychange after focus settled must not trigger another poll.
+  doc.dispatchEvent(new sandbox.Event('visibilitychange'));
+  await settle();
+  assert.equal(eligibleAgentCalls, pollsWhileHiddenStart + 1, 'follow-up visibilitychange after catch-up does not poll again');
+
+  // 6) Revealing the hidden chat triggers exactly one coalesced catch-up rebuild.
+  assert.ok(mutationCallbacks.length > 0, 'hidden chat with deferred updates is watched for reveal');
+  mountHidden._visible = true;
+  const aBeforeReveal = mountA.replaceChildrenCount;
+  const bBeforeReveal = mountB.replaceChildrenCount;
+  const hBeforeReveal = mountHidden.replaceChildrenCount;
+  for (const cb of mutationCallbacks.slice()) cb([]);
+  await settle();
+  assert.equal(mountHidden.replaceChildrenCount - hBeforeReveal, 1, 'revealed hidden chat catches up in one rebuild');
+  assert.equal(mountA.replaceChildrenCount - aBeforeReveal, 0, 'visible chat A does not rebuild when chat B reveals');
+  assert.equal(mountB.replaceChildrenCount - bBeforeReveal, 0, 'visible chat B does not rebuild when chat B reveals');
+});
+
+test('turn-picker skips redundant rebuilds on repeated unchanged inventory events, preserves editing focus and user actions, and catches up hidden views', async () => {
+  const timeouts = new Map();
+  let nextTimerId = 1;
+  const docListeners = new Map();
+  const winListeners = new Map();
+  const mutationCallbacks = [];
+
+  class FocusPickerNode {
+    constructor(tag, doc, visible = true) {
+      this.tagName = tag.toUpperCase();
+      this.nodeType = 1;
+      this.ownerDocument = doc;
+      this.children = [];
+      this.parentNode = null;
+      this.isConnected = true;
+      this._visible = visible;
+      this.replaceChildrenCount = 0;
+      this.attributes = Object.create(null);
+      this.style = { setProperty(k, v) { this[k] = String(v); }, removeProperty(k) { delete this[k]; } };
+      this.className = '';
+      this._text = '';
+      this.open = false;
+      this.hidden = false;
+      this.disabled = false;
+      this.checked = false;
+      this.value = '';
+      this.scrollTop = 0;
+      this.listeners = new Map();
+      this.classList = {
+        contains: (cls) => this.className.split(/\s+/).includes(cls),
+        add: () => {},
+        remove: () => {},
+        toggle: () => {},
+      };
+    }
+    get textContent() { return this._text || this.children.map((c) => c.textContent || '').join(''); }
+    set textContent(v) { this._text = String(v); this.children = []; }
+    setAttribute(k, v) { this.attributes[k] = String(v); }
+    getAttribute(k) { return Object.hasOwn(this.attributes, k) ? this.attributes[k] : null; }
+    hasAttribute(k) { return Object.hasOwn(this.attributes, k); }
+    removeAttribute(k) { delete this.attributes[k]; }
+    appendChild(c) {
+      if (c && c.nodeType === 11) {
+        const items = c.children.splice(0);
+        for (const item of items) this.appendChild(item);
+        return c;
+      }
+      if (c && typeof c === 'object') { c.parentNode = this; this.children.push(c); }
+      return c;
+    }
+    append(...items) { for (const i of items) this.appendChild(i); }
+    insertBefore(c, ref) {
+      if (c && typeof c === 'object') {
+        const existing = this.children.indexOf(c);
+        if (existing >= 0) this.children.splice(existing, 1);
+        const idx = ref ? this.children.indexOf(ref) : -1;
+        c.parentNode = this;
+        if (idx >= 0) this.children.splice(idx, 0, c);
+        else this.children.push(c);
+      }
+      return c;
+    }
+    removeChild(c) {
+      const idx = this.children.indexOf(c);
+      if (idx >= 0) this.children.splice(idx, 1);
+      if (c) c.parentNode = null;
+      return c;
+    }
+    contains(node) {
+      let cur = node;
+      while (cur) { if (cur === this) return true; cur = cur.parentNode; }
+      return false;
+    }
+    replaceChildren(...items) {
+      this.replaceChildrenCount += 1;
+      this.children = [];
+      for (const i of items) this.appendChild(i);
+    }
+    remove() {
+      if (this.parentNode) {
+        const idx = this.parentNode.children.indexOf(this);
+        if (idx >= 0) this.parentNode.children.splice(idx, 1);
+        this.parentNode = null;
+      }
+      this.isConnected = false;
+    }
+    addEventListener(type, fn, opts) {
+      if (!this.listeners.has(type)) this.listeners.set(type, []);
+      this.listeners.get(type).push({ fn, once: !!(opts && opts.once) });
+    }
+    dispatchLocal(type, event = {}) {
+      const list = (this.listeners.get(type) || []).slice();
+      for (const entry of list) {
+        if (entry.once) {
+          this.listeners.set(type, (this.listeners.get(type) || []).filter((e) => e !== entry));
+        }
+        entry.fn({ currentTarget: this, target: this, ...event });
+      }
+    }
+    removeEventListener() {}
+    focus() { this.ownerDocument.activeElement = this; }
+    checkVisibility() { return this._visible; }
+    querySelector(sel) { return this.querySelectorAll(sel)[0] || null; }
+    querySelectorAll(sel) {
+      const out = [];
+      const parts = sel.split(',').map((s) => s.trim());
+      const matches = (c) => parts.some((p) => {
+        if (/^[a-z]+$/i.test(p)) return c.tagName === p.toUpperCase();
+        const attr = /^\[([^\]=]+)(?:="([^"]*)")?\]$/.exec(p);
+        if (attr) return c.hasAttribute?.(attr[1]) && (attr[2] === undefined || c.getAttribute(attr[1]) === attr[2]);
+        return false;
+      });
+      const walk = (n) => {
+        for (const c of n.children || []) {
+          if (matches(c)) out.push(c);
+          walk(c);
+        }
+      };
+      walk(this);
+      return out;
+    }
+  }
+
+  const doc = {
+    visibilityState: 'visible',
+    activeElement: null,
+    head: null,
+    body: null,
+    createElement(tag) { return new FocusPickerNode(tag, doc, true); },
+    createTextNode(t) { return { nodeType: 3, textContent: String(t) }; },
+    addEventListener(type, fn) {
+      if (!docListeners.has(type)) docListeners.set(type, []);
+      docListeners.get(type).push(fn);
+    },
+    removeEventListener(type, fn) {
+      const list = docListeners.get(type);
+      if (list) docListeners.set(type, list.filter((item) => item !== fn));
+    },
+    dispatchEvent(event) {
+      for (const fn of (docListeners.get(event?.type) || []).slice()) fn(event);
+      return true;
+    },
+    querySelectorAll() { return []; },
+  };
+  doc.head = new FocusPickerNode('head', doc, true);
+  doc.body = new FocusPickerNode('body', doc, true);
+
+  let observedAt = Date.now();
+  const makeRow = (modelId, obsIso) => ({
+    kind: 'claude-code',
+    label: 'Claude Code',
+    eligible: true,
+    status: 'ready',
+    modelOptions: [
+      { id: modelId, label: modelId, effortOptions: [{ id: 'high', label: 'High' }, { id: 'medium', label: 'Medium' }] },
+      { id: modelId + '-alt', label: modelId + ' Alt', effortOptions: [{ id: 'high', label: 'High' }] },
+    ],
+    modelDiscovery: { source: 'acp-session-config', observedAt: obsIso },
+    catalogRevision: '1'.repeat(64),
+    runtimeRevision: '2'.repeat(64),
+    capabilities: { readOnly: true },
+  });
+  let proj1Model = 'claude-v1';
+  let proj2Model = 'claude-p2';
+  let obsCounter = 0;
+  let retryCalls = 0;
+
+  const host = {
+    acpEnabled: true,
+    acpStartupPending: false,
+    agentInventoryReady: true,
+    agentInventoryInitializing: true,
+    agentInventoryStartupSettled: false,
+    trustedHostRoutesRevision: 0,
+    pausePolicyRevision: 'c'.repeat(64),
+    get agentInventoryObservedAtMs() { return observedAt; },
+    agentInventoryForProject(root) {
+      const obsIso = new Date(observedAt).toISOString();
+      const row = makeRow(root === '/proj-1' ? proj1Model : proj2Model, obsIso);
+      return {
+        ready: true,
+        initializing: true,
+        hostStartupPending: true,
+        unavailableReason: null,
+        agentStates: { 'claude-code': 'enabled' },
+        agents: [row],
+        eligibleAgents: [{ kind: row.kind, label: row.label, capabilities: row.capabilities }],
+      };
+    },
+    setAgentProjectRoot() {},
+    async refreshEligibleAgents() { return []; },
+    async retryAgent({ kind }) { retryCalls += 1; return { refreshed: true, kind }; },
+    async projectCouncilPresence() { return { ok: true, present: false }; },
+    async loadCouncilDefaults() { return { ok: true, defaults: [], warnings: [] }; },
+    async projectCouncilFavourite() { return { ok: true, favourite: null }; },
+  };
+
+  const sandbox = {
+    globalThis: null,
+    window: null,
+    document: doc,
+    __codexLinuxAcpTaskUiBridge: host,
+    MutationObserver: class {
+      constructor(cb) { mutationCallbacks.push(cb); }
+      observe() {}
+      disconnect() {}
+    },
+    setTimeout(cb, delay) { const id = nextTimerId++; timeouts.set(id, { id, cb, delay: Number(delay) || 0 }); return id; },
+    clearTimeout(id) { timeouts.delete(id); },
+    setInterval() { return 0; },
+    clearInterval() {},
+    queueMicrotask: (fn) => queueMicrotask(fn),
+    addEventListener(type, fn) {
+      if (!winListeners.has(type)) winListeners.set(type, []);
+      winListeners.get(type).push(fn);
+    },
+    removeEventListener() {},
+    getComputedStyle() { return { display: 'block', visibility: 'visible', contentVisibility: 'visible' }; },
+    Event: class Event { constructor(type) { this.type = type; } },
+    CustomEvent: class CustomEvent { constructor(type, init) { this.type = type; this.detail = init?.detail; } },
+    Date,
+    Map,
+    WeakMap,
+    Set,
+    Array,
+    Object,
+    Promise,
+    JSON,
+    Math,
+    Number,
+    String,
+    Boolean,
+    RegExp,
+    Error,
+    console,
+  };
+  sandbox.window = sandbox;
+  sandbox.globalThis = sandbox;
+  doc.defaultView = sandbox;
+
+  const picker = vm.runInNewContext(`(${acpTurnPickerFactory.toString()})()`, sandbox);
+  const settle = async () => { for (let i = 0; i < 10; i += 1) await new Promise((r) => setImmediate(r)); };
+
+  const mount1 = new FocusPickerNode('div', doc, true);
+  const mount2 = new FocusPickerNode('div', doc, true);
+  const mountHidden = new FocusPickerNode('div', doc, false);
+  doc.body.appendChild(mount1);
+  doc.body.appendChild(mount2);
+  doc.body.appendChild(mountHidden);
+
+  picker.Entry({ jsx: (_, props) => props, taskId: 'task-p1', projectRoot: '/proj-1', submitKey() {} }).ref(mount1);
+  picker.Entry({ jsx: (_, props) => props, taskId: 'task-p2', projectRoot: '/proj-2', submitKey() {} }).ref(mount2);
+  picker.Entry({ jsx: (_, props) => props, taskId: 'task-p1-hidden', projectRoot: '/proj-1', submitKey() {} }).ref(mountHidden);
+  await settle();
+
+  // Open mount1 disclosure and select claude-code so its model <select> renders, then focus it.
+  const details1 = mount1.querySelector('details');
+  assert.ok(details1, 'mount1 renders disclosure');
+  details1.open = true;
+  details1.dispatchLocal('toggle');
+  await settle();
+  const agentCheckbox = mount1.querySelectorAll('input').find(
+    (el) => el.type === 'checkbox' && el.getAttribute('data-acp-focus') === 'claude-code:select-agent'
+  );
+  assert.ok(agentCheckbox, 'mount1 renders a claude-code selection checkbox');
+  agentCheckbox.checked = true;
+  agentCheckbox.dispatchLocal('change');
+  await settle();
+  const focusedSelect = mount1.querySelector('select');
+  assert.ok(focusedSelect, 'mount1 renders a model/effort select control');
+  doc.activeElement = focusedSelect;
+
+  const m1Before = mount1.replaceChildrenCount;
+  const m2Before = mount2.replaceChildrenCount;
+  const mhBefore = mountHidden.replaceChildrenCount;
+
+  // 20 identical inventory-change dispatches (advancing only observation timestamps).
+  for (let i = 0; i < 20; i += 1) {
+    obsCounter += 1;
+    observedAt += 1000;
+    doc.dispatchEvent(new sandbox.Event('codex-acp-inventory-change'));
+  }
+  await settle();
+  assert.equal(mount1.replaceChildrenCount - m1Before, 0, '20 identical inventory events cause zero rebuilds on chat 1');
+  assert.equal(mount2.replaceChildrenCount - m2Before, 0, '20 identical inventory events cause zero rebuilds on chat 2');
+  assert.equal(mountHidden.replaceChildrenCount - mhBefore, 0, '20 identical inventory events cause zero rebuilds on hidden chat');
+  assert.equal(doc.activeElement, focusedSelect, 'focused editing control stays intact across unchanged inventory events');
+
+  // Change ONLY /proj-1 while focusedSelect is being edited: chat 1 defers until blur, chat 2 (/proj-2) skips, hidden defers.
+  proj1Model = 'claude-v2';
+  observedAt += 1000;
+  doc.dispatchEvent(new sandbox.Event('codex-acp-inventory-change'));
+  await settle();
+  assert.equal(mount1.replaceChildrenCount - m1Before, 0, 'focused editing control defers rebuild until blur');
+  assert.equal(mount2.replaceChildrenCount - m2Before, 0, 'unrelated project chat 2 does not rebuild when proj-1 changes');
+  assert.equal(mountHidden.replaceChildrenCount - mhBefore, 0, 'hidden chat on proj-1 defers rebuild while hidden');
+
+  // Blur the editing control -> deferred render fires once for chat 1.
+  doc.activeElement = null;
+  focusedSelect.dispatchLocal('blur');
+  for (const t of [...timeouts.values()].filter((t) => t.delay === 0)) {
+    timeouts.delete(t.id);
+    t.cb();
+  }
+  await settle();
+  assert.equal(mount1.replaceChildrenCount - m1Before, 1, 'chat 1 renders deferred change once after blur');
+  assert.equal(mount2.replaceChildrenCount - m2Before, 0, 'chat 2 still untouched after chat 1 blur');
+
+  // User action (unselecting the agent checkbox) renders immediately.
+  const m1BeforeAction = mount1.replaceChildrenCount;
+  const checkboxAfter = mount1.querySelectorAll('input').find(
+    (el) => el.type === 'checkbox' && el.getAttribute('data-acp-focus') === 'claude-code:select-agent'
+  );
+  assert.ok(checkboxAfter, 'agent selection checkbox remains mounted after blur render');
+  checkboxAfter.checked = false;
+  checkboxAfter.dispatchLocal('change');
+  await settle();
+  assert.equal(mount1.replaceChildrenCount - m1BeforeAction, 1, 'user agent toggle renders immediately');
+
+  // Document hidden suppresses rebuilds across multiple real changes, then catches up once on visibilitychange.
+  doc.visibilityState = 'hidden';
+  doc.dispatchEvent(new sandbox.Event('visibilitychange'));
+  const m1HiddenStart = mount1.replaceChildrenCount;
+  const m2HiddenStart = mount2.replaceChildrenCount;
+  const mhHiddenStart = mountHidden.replaceChildrenCount;
+  for (const nextModel of ['claude-v3', 'claude-v4', 'claude-v5']) {
+    proj1Model = nextModel;
+    proj2Model = nextModel + '-p2';
+    observedAt += 1000;
+    doc.dispatchEvent(new sandbox.Event('codex-acp-inventory-change'));
+  }
+  await settle();
+  assert.equal(mount1.replaceChildrenCount - m1HiddenStart, 0, 'hidden document suppresses chat 1 rebuilds');
+  assert.equal(mount2.replaceChildrenCount - m2HiddenStart, 0, 'hidden document suppresses chat 2 rebuilds');
+  assert.equal(mountHidden.replaceChildrenCount - mhHiddenStart, 0, 'hidden document suppresses hidden chat rebuilds');
+
+  doc.visibilityState = 'visible';
+  doc.dispatchEvent(new sandbox.Event('visibilitychange'));
+  await settle();
+  assert.equal(mount1.replaceChildrenCount - m1HiddenStart, 1, 'chat 1 coalesces 3 hidden updates into 1 catch-up rebuild');
+  assert.equal(mount2.replaceChildrenCount - m2HiddenStart, 1, 'chat 2 coalesces 3 hidden updates into 1 catch-up rebuild');
+  assert.equal(mountHidden.replaceChildrenCount - mhHiddenStart, 0, 'still-hidden chat stays deferred on document return');
+
+  // Reveal hidden chat -> catches up once.
+  mountHidden._visible = true;
+  for (const cb of mutationCallbacks.slice()) cb([]);
+  await settle();
+  assert.equal(mountHidden.replaceChildrenCount - mhHiddenStart, 1, 'hidden chat catches up in 1 rebuild upon reveal');
+  assert.equal(retryCalls, 0);
 });

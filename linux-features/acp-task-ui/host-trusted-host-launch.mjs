@@ -108,6 +108,19 @@ function refuseLaunchAdmission(result, activeSessions) {
   return { ...refusal, startupError: beforeTransportRefusal(error) };
 }
 
+// The owner can replace or revoke a selection while its session is starting.
+// That stays a refusal. Callers use this only where nothing was launched, so the
+// host can report the message as unsent instead of holding the session.
+function refuseRetiredSelection(reason, selection, cause = null) {
+  const { revokedAt, revokedReason } = selection.snapshot();
+  const detail = revokedAt !== null ? `the selection was revoked (${revokedReason})`
+    : cause instanceof Error ? cause.message : "the selection is no longer current";
+  const error = Object.assign(new Error(
+    `Trusted host access changed before launch: ${detail}. No agent process was started.`),
+  { code: "ACP_TRUSTED_HOST_SELECTION_RETIRED", launchReason: reason });
+  return { ...refuse(reason, detail), startupError: beforeTransportRefusal(error) };
+}
+
 function validateLaunchFields({ command, args, cwd, env }) {
   if (typeof command !== "string" || !path.isAbsolute(command)) return "command-not-absolute";
   if (path.normalize(command) !== command || command.includes("..")) return "command-not-canonical";
@@ -513,10 +526,10 @@ export async function createTrustedHostTransportForSelection({
   }
 
   const selected = selection.snapshot();
-  if (selected.launchState !== "ready") return refuse("selection-not-ready",
-    selected.launchReason ?? null);
-  if (selected.revokedAt !== null) return refuse("grant-revoked");
-  if (now() >= selected.expiresAt) return refuse("selection-expired");
+  if (selected.launchState !== "ready") return refuseRetiredSelection("selection-not-ready", selection);
+  if (selected.revokedAt !== null) return refuseRetiredSelection("grant-revoked", selection);
+  if (now() >= selected.expiresAt)
+    return refuseRetiredSelection("selection-expired", selection, new Error("the selection expired"));
   const route = routes.get(selected.routeId, selected.runtimeDigest);
   if (route === null || route.launchReady !== true) {
     return refuse("route-unavailable");
@@ -557,6 +570,9 @@ export async function createTrustedHostTransportForSelection({
   if (retained.runtime.runtimeDigest !== selected.runtimeDigest) {
     return refuse("runtime-digest-mismatch");
   }
+  // Verifying the runtime yields, and nothing is reserved or prepared yet.
+  try { selection.assertCurrent(); }
+  catch (error) { return refuseRetiredSelection("selection-changed", selection, error); }
 
   workspaceClaim = trustedHostCheckoutClaimForLaunch(workspaceClaim, resolveCurrentSelection, sessionId);
   const liveSelection = { ...selected, revoked: selected.revokedAt !== null };
@@ -716,6 +732,12 @@ export async function createTrustedHostTransportForSelection({
     }
     if (cleanupConfirmed) started = { ...started, cleanup: { ...started.cleanup,
       confirmed: true, executionPossible: false } };
+    if (cleanupConfirmed) {
+      try { selection.assertCurrent(); }
+      catch (error) {
+        started = { ...started, startupError: refuseRetiredSelection(started.reason, selection, error).startupError };
+      }
+    }
   } else if (!started.ok && started.cleanup?.wireCleanup?.status === "CONFIRMED_EMPTY" && cleanupLaunch !== null) {
     try { await cleanupLaunch({ evidence: started.cleanup.wireCleanup }); } catch {}
   }

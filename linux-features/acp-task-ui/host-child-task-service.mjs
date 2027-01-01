@@ -3592,6 +3592,10 @@ export function createAcpChildTaskHost(options = {}) {
   // for every writable selection; dispatch rechecks current runtime readiness.
   const grantReadinessCache = new CatalogCache();
   const readinessGenerations = new ProjectReadinessMap();
+  // Latest single-kind refresh entry verified within this process/scope.
+  // Used only by same-operation router retry projection when adapter, generation,
+  // runtime revision, and trusted-host route state all match unchanged.
+  const verifiedRefreshEntries = new ProjectReadinessMap();
   // Latest completed runtime observation, independent of the catalog cache.
   // A live session can reuse its bound catalog, but not ignore a later
   // observed admission failure or a different runtime identity.
@@ -3873,6 +3877,7 @@ export function createAcpChildTaskHost(options = {}) {
   function invalidateGrantReadiness(kind) {
     readinessGenerations.set(kind, (readinessGenerations.get(kind) ?? 0) + 1);
     grantReadinessCache.delete(kind);
+    verifiedRefreshEntries.delete(kind);
     desktopInventorySnapshots.delete(kind);
     cachedReadinessInFlight.delete(kind);
     if (readinessKey(kind) !== kind) return;
@@ -25339,6 +25344,17 @@ export function createAcpChildTaskHost(options = {}) {
               noteCouncilNoContact(request, sessionCreationInvoked);
               throw councilError(councilRefusal, "ACP_STARTUP_RETIRED");
             }
+            // Steering can replace the grant while a new session starts. Use its
+            // exact counterpart; anything else stays revoked and is refused.
+            if (request.trustedHostSelection != null && request.actor === 'codex' && !isResume &&
+                request.reopenChildId == null && request.runtimeRollover === undefined && !request.autopilotCapability) {
+              const current = currentTrustedHostSelectionForAutomaticResume(request);
+              if (current !== null && current !== request.trustedHostSelection &&
+                  current.snapshot().sharedBrowser === request.trustedHostSelection.snapshot().sharedBrowser) {
+                request.trustedHostSelection = current;
+                sessionArgs.trustedHost = Object.freeze({ ...sessionArgs.trustedHost, selection: current });
+              }
+            }
             writerSessionAttempted ||= isolatedCopy !== null;
             request.dispatchState.attempted = true;
             sessionCreationInvoked = true;
@@ -35507,11 +35523,50 @@ export function createAcpChildTaskHost(options = {}) {
         desktopInventory && params?.snapshotOnly === true)));
   }
 
-  async function checkProjectlessAgent(params) {
+  async function projectVerifiedAgentInventory(params) {
     if (draining) return refuseWhileDraining();
     const kind = trimmed(params?.kind);
+    if (kind === null || !KIND_PATTERN.test(kind)) return null;
+    const agentStates = params?.agentStates ?? null;
+    if (agentStates !== null && agentStates[kind] !== "enabled") return null;
+    const scopeRoot = params !== null && typeof params === "object" &&
+        Object.hasOwn(params, "projectRoot") && params.projectRoot !== undefined
+      ? trimmed(params.projectRoot) : undefined;
+    if (scopeRoot === null) return null;
+    return readinessProject.run(scopeRoot, () => {
+      const adapter = adapters.get(kind);
+      const verified = verifiedRefreshEntries.get(kind);
+      if (!adapter || !verified || verified.adapter !== adapter) return null;
+      if (verified.entry?.agent !== params?.expectedAgent) return null;
+      if ((readinessGenerations.get(kind) ?? 0) !== verified.generation) return null;
+      if (verified.runtimeRevision === null ||
+          verified.runtimeRevision !== params?.expectedRuntimeRevision) return null;
+      if (adapter.inventoryRuntimeRevision !== null &&
+          adapter.inventoryRuntimeRevision !== verified.runtimeRevision) return null;
+      if (Date.now() >= (verified.readiness.modelDiscovery?.limitedUntilMs ?? Infinity)) return null;
+      if (adapter.kind === "pi" &&
+          verified.readiness.routeStates?.some(route => route.state === "pending")) return null;
+      if (adapter.kind === "opencode" &&
+          adapter.inventoryModelIds.some(id => !verified.readiness.modelOptions?.some(model => model.id === id)))
+        return null;
+      verifiedRefreshEntries.delete(kind);
+      const policyState = pausePolicyState();
+      const input = inventoryProjectionInputs.get(verified.entry);
+      const projected = input ? reprojectCheckedInventory(input.adapter, input.readiness, input.deadline,
+        input.initial, input.checked, policyState) : verified.entry;
+      return succeed({
+        eligibleAgents: projected.eligibleAgent === null ? [] : [projected.eligibleAgent],
+        agents: [projected.agent],
+        pausePolicyRevision: pausePolicyRevision(policyState),
+      });
+    });
+  }
+
+  function evaluateAndRecordProjectlessAgent(params) {
+    if (draining) return { error: refuseWhileDraining() };
+    const kind = trimmed(params?.kind);
     if (kind === null || !KIND_PATTERN.test(kind) || !candidates.has(kind))
-      return fail("an exact configured ACP agent kind is required");
+      return { error: fail("an exact configured ACP agent kind is required") };
     const base = candidates.get(kind);
     // Fresh candidate snapshot is authoritative; evaluate against it so a
     // reinstall or update since the last check is observed without launching
@@ -35529,6 +35584,39 @@ export function createAcpChildTaskHost(options = {}) {
       versionState: evaluated.versionState ?? null,
     };
     projectlessEligibilityChecks.set(kind, record);
+    return { kind, evaluated };
+  }
+
+  // Descriptor-only pre-check for the router before deciding whether to start
+  // a cold adapter. Blocked/ineligible candidates return their full blocked
+  // inventory without touching any adapter; eligible candidates skip the
+  // redundant pre-discovery inventory read.
+  async function evaluateProjectlessAgent(params) {
+    const checked = evaluateAndRecordProjectlessAgent(params);
+    if (checked.error) return checked.error;
+    const { kind, evaluated } = checked;
+    if (evaluated.blocked || !evaluated.eligible) {
+      const inventory = await readinessProject.run(null, () =>
+        listAgentInventory(kind, false, true, null));
+      return succeed({
+        kind,
+        evaluated,
+        agent: inventory.agents?.find(a => a.kind === kind) ?? null,
+        inventory,
+        projectlessChecked: true,
+      });
+    }
+    return succeed({
+      kind,
+      evaluated,
+      projectlessChecked: true,
+    });
+  }
+
+  async function checkProjectlessAgent(params) {
+    const checked = evaluateAndRecordProjectlessAgent(params);
+    if (checked.error) return checked.error;
+    const { kind, evaluated } = checked;
     // Return the refreshed inventory for this single kind so the picker can
     // re-render without waiting for a separate poll. run within the
     // projectless scope so listAgentInventory sees scopeRoot === null.
@@ -35548,23 +35636,49 @@ export function createAcpChildTaskHost(options = {}) {
     // When a version-admissible check passes, warm that single adapter's
     // model catalog so the picker can offer model/effort selection without
     // waiting for a later Refresh. Still projectless-scoped and single-kind.
-    const checked = await checkProjectlessAgent(params);
-    if (!checked.ok) return checked;
-    const kind = trimmed(params?.kind);
-    const evaluated = checked.json?.evaluated;
-    if (!evaluated || evaluated.blocked || !evaluated.eligible) return checked;
+    const checked = evaluateAndRecordProjectlessAgent(params);
+    if (checked.error) return checked.error;
+    const { kind, evaluated } = checked;
     const adapter = adapters.get(kind);
-    if (!adapter) return checked;
-    // Bounded discovery + readiness for this kind only; no other kind is
-    // launched. Failures leave the check record intact for retry.
-    try {
-      const discovery = await discoverAdapterModels(adapter, {}, true);
-      if (discovery?.result?.refreshed === true) {
-        await boundedAdapterReadiness(adapter, true, discovery.token);
-      }
-    } catch { /* discovery failure is advisory; inventory will report it */ }
-    const inventory = await readinessProject.run(null, () =>
-      listAgentInventory(kind, false, true, null));
+    if (evaluated.blocked || !evaluated.eligible || !adapter) {
+      const inventory = await readinessProject.run(null, () =>
+        listAgentInventory(kind, false, true, null));
+      return succeed({
+        kind,
+        evaluated,
+        agent: inventory.agents?.find(a => a.kind === kind) ?? null,
+        inventory,
+        projectlessChecked: true,
+      });
+    }
+    // Single-pass bounded discovery + post-discovery fresh readiness for this
+    // kind only; project the verified readiness directly instead of repeating
+    // pre-discovery and post-readiness fresh inventory probes.
+    const inventory = await readinessProject.run(null, async () => {
+      let discovery = null;
+      try {
+        discovery = await discoverAdapterModels(adapter, {}, true);
+      } catch { /* discovery failure is advisory; readiness/inventory will report it */ }
+      const afterDiscovery = discovery?.result?.refreshed === true ? discovery.token : null;
+      const [readiness, deadline] = await Promise.all([
+        boundedAdapterReadiness(adapter, true, afterDiscovery),
+        credentialDeadline(adapter.kind),
+      ]);
+      const entry = readiness.status === "readiness-check-timed-out"
+        ? await timedOutInventoryEntry(adapter)
+        : await checkedInventoryForReadiness(adapter, retainInventoryChoices(adapter, readiness), deadline);
+      const policyState = pausePolicyState();
+      const input = inventoryProjectionInputs.get(entry);
+      const projected = input ? reprojectCheckedInventory(input.adapter, input.readiness, input.deadline,
+        input.initial, input.checked, policyState) : entry;
+      const row = projected.agent;
+      return {
+        eligibleAgents: row.eligible ? [{ kind: row.kind, label: row.label }] : [],
+        agents: [row],
+        pausePolicyRevision: pausePolicyRevision(policyState),
+        projectless: true,
+      };
+    });
     return succeed({
       kind,
       evaluated,
@@ -35589,6 +35703,7 @@ export function createAcpChildTaskHost(options = {}) {
     if (adapter == null) {
       return fail(candidates.get(kind)?.reason ?? `ACP agent '${kind}' is not configured`);
     }
+    verifiedRefreshEntries.delete(kind);
     const startupCheck = desktopInventory && params?.startupCheck === true;
     async function discoveryFailed(reason, timedOut = false) {
       if (startupCheck) {
@@ -35629,7 +35744,9 @@ export function createAcpChildTaskHost(options = {}) {
         refreshed?.result?.timedOut === true);
     const readiness = await grantDiagnosticStage(diagnosticTrace, "model-refresh", "readiness",
       () => boundedAdapterReadiness(adapter, true, refreshed.token, modelIds));
+    const verifiedGeneration = readinessGenerations.get(kind) ?? 0;
     if (!readiness.eligible || readiness.modelDiscoveryRequired === true) {
+      verifiedRefreshEntries.delete(kind);
       if (startupCheck) await checkedInventoryForReadiness(adapter,
         retainInventoryChoices(adapter, { ...readiness, eligible: false,
           ...(readiness.modelDiscoveryRequired === true ? { status: "readiness-check-failed" } : {}) }),
@@ -35640,6 +35757,15 @@ export function createAcpChildTaskHost(options = {}) {
     // freshly checked write fields as full inventory, including revocations.
     const entry = await checkedInventoryForReadiness(adapter, readiness,
       await credentialDeadline(kind), { fresh: true });
+    if (modelIds === undefined && (readinessGenerations.get(kind) ?? 0) === verifiedGeneration) {
+      verifiedRefreshEntries.set(kind, {
+        adapter,
+        generation: verifiedGeneration,
+        runtimeRevision: readiness.runtimeRevision ?? null,
+        readiness,
+        entry,
+      });
+    }
     return succeed({ kind, refreshed: true, modelOptions: entry.agent.modelOptions,
       modelDiscovery: readiness.modelDiscovery, catalogRevision: readiness.catalogRevision,
       runtimeRevision: readiness.runtimeRevision,
@@ -36379,7 +36505,9 @@ export function createAcpChildTaskHost(options = {}) {
     updateAgentCandidate,
     registerCheckoutWriterProver,
     eligibleAgents: (params) => trackOperation(() => eligibleAgents(params)),
+    projectVerifiedAgentInventory: (params) => trackOperation(() => projectVerifiedAgentInventory(params)),
     refreshAgentModels: (params) => trackOperation(() => refreshAgentModels(params)),
+    evaluateProjectlessAgent: (params) => trackOperation(() => evaluateProjectlessAgent(params)),
     checkProjectlessAgent: (params) => trackOperation(() => checkProjectlessAgent(params)),
     checkProjectlessAgentWithRefresh: (params) => trackOperation(() => checkProjectlessAgentWithRefresh(params)),
     commitOwnerDirectSend,

@@ -396,8 +396,9 @@ test("a selected Claude host session runs the selected runtime as the desktop us
   minted.selection.revoke("fixture revocation");
   await assert.rejects(adapter.createSession({ childId: "claude-after-revoke", parentTaskId: "claude-task",
     targetMode: "read-only", target: "/workspace", projectRoot: project, selection, trustedHost }),
-  (error) => error.code === "CLAUDE_TRUSTED_HOST_LAUNCH_REFUSED" &&
-    ["selection-not-ready", "grant-revoked"].includes(error.launchReason));
+  (error) => error.code === "ACP_TRUSTED_HOST_SELECTION_RETIRED" &&
+    error.launchReason === "selection-not-ready" && /fixture revocation/u.test(error.message) &&
+    isBeforeTransportRefusal(error));
   assert.equal(hostLaunches, 2);
   assert.equal(confinedLaunches, 0);
   assert.equal((await adapter.shutdown()).confirmedEmpty, true);

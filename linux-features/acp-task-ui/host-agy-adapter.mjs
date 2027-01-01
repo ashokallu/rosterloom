@@ -26,7 +26,8 @@ import { pathToFileURL } from "node:url";
 import { isDeepStrictEqual } from "node:util";
 import { homedir } from "node:os";
 
-import { AGY_ROLE_ID, agyCliSignInGuidance, agyCredentialHome, requireAgyPersonalOAuthMethod } from "./host-agy-runtime.mjs";
+import { AGY_ROLE_ID, agyCliSignInGuidance, agyCredentialHome, requireAgyPersonalOAuthMethod,
+  runAgyDiscoveryOperation } from "./host-agy-runtime.mjs";
 import { AGY_TESTED_CLI_VERSION, AGY_TESTED_SERVER_VERSION } from "./host-agy-candidate.mjs";
 import { DIAGNOSTIC_OPERATIONS } from "./host-diagnostics.mjs";
 
@@ -940,7 +941,9 @@ export async function createAgyReadOnlyAdapter({ featureDir, coreDir = path.join
     return proof;
   }
 
-  async function discoverModelOptions() {
+  const discoverModelOptions = () => runAgyDiscoveryOperation(discoverCurrentModels);
+
+  async function discoverCurrentModels() {
     if (shuttingDown) return { refreshed: false, reason: "Antigravity adapter is shutting down" };
     if (!await runtimeProof({ fresh: true, acceptChanged: true })) {
       return { refreshed: false, reason: "Antigravity runtime changed" };

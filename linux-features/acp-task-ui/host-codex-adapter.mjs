@@ -135,6 +135,11 @@ export async function probeCodexModelOptions({ featureDir, coreDir = path.join(f
   }
   const proof = await verifyRuntime({ fresh: true });
   if (!proof.prerequisitesVerified) throw new Error(proof.reason);
+  return probeVerifiedModelOptions({ featureDir, coreDir, createConfinedTransport, proof });
+}
+
+// Not exported: callers outside this module cannot supply a proof.
+async function probeVerifiedModelOptions({ featureDir, coreDir, createConfinedTransport, proof }) {
   const [{ AcpControlCore, appendSessionUpdate }, { CodexNotificationTransport }] = await Promise.all([
     import(pathToFileURL(path.join(coreDir, "core.mjs")).href),
     import(pathToFileURL(path.join(coreDir, "codex-notification-transport.mjs")).href),
@@ -324,9 +329,10 @@ export async function createCodexReadOnlyAdapter({ featureDir, coreDir = path.jo
   async function discoverModelOptions() {
     if (shuttingDown) return { refreshed: false, reason: "Codex ACP adapter is shutting down" };
     const discovery = ++discoveriesStarted;
-    if (!await runtimeProof({ fresh: true, acceptChanged: true })) return { refreshed: false, reason: "Codex ACP runtime is unavailable" };
-    const result = await probeCodexModelOptions({ featureDir, coreDir, verifyRuntime,
-      createConfinedTransport: launchOwnedTransport });
+    const proof = await runtimeProof({ fresh: true, acceptChanged: true });
+    if (!proof) return { refreshed: false, reason: "Codex ACP runtime is unavailable" };
+    const result = await probeVerifiedModelOptions({ featureDir, coreDir,
+      createConfinedTransport: launchOwnedTransport, proof });
     if (result.runtimeRevision !== runtimeRevision) {
       return { refreshed: false, reason: "Codex ACP model discovery used a different runtime revision" };
     }

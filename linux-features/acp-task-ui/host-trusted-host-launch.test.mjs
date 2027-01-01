@@ -4,7 +4,7 @@ import { isBeforeTransportRefusal } from './host-catalog-lease.mjs';
 import { spawn, spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { once } from 'node:events';
-import { chmod, mkdir, mkdtemp, readFile, readlink, rm, symlink, writeFile } from 'node:fs/promises';
+import { chmod, mkdir, mkdtemp, readFile, readlink, realpath, rm, symlink, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -1413,6 +1413,62 @@ test('parallel verified checkout launches wait for startup and then coexist', as
   const started = await Promise.all([first, second]);
   assert.equal(started.every(result => result.ok), true);
   assert.equal(h.constructed(), 2);
+});
+
+test('a selection retired during startup is denied with proof that nothing was launched', async t => {
+  const replaced = 'replaced by a new owner selection';
+  const scopes = abandoned => ({ prepare: async () => ({}), abandonUnstarted: async () => abandoned });
+  for (const [stage, reason, proven] of [
+    ['before launch', 'selection-not-ready', true],
+    ['while the runtime is verified', 'selection-changed', true],
+    ['while the scope is prepared', 'host-current-check-failed', true],
+    ['while an unconfirmed scope is prepared', 'host-current-check-failed', false],
+  ]) {
+    const h = await selectionHarness(t);
+    const registry = createTrustedHostActiveRegistry();
+    const selection = h.select('turn-replaced');
+    const revoke = () => selection.revoke(replaced);
+    // Even a current replacement is never adopted in place of the launched selection.
+    const replacement = h.select('turn-replaced');
+    let runtimeReads = 0;
+    if (stage === 'before launch') revoke();
+    const scopeManager = stage.includes('scope') ? scopes(proven) : null;
+    if (scopeManager) scopeManager.prepare = async () => { revoke(); return {}; };
+    const result = await createTrustedHostTransportForSelection({
+      selection, resolveCurrentSelection: () => replacement, routes: h.routes, sessionId: 'session-replaced',
+      StdioJsonRpcTransport: h.Transport, activeRegistry: registry, workspaceClaim: worktree('/work/replaced'),
+      scopeManager,
+      realpathImpl: async file => {
+        runtimeReads += 1;
+        if (stage === 'while the runtime is verified') revoke();
+        return realpath(file);
+      },
+    });
+    assert.equal(result.ok, false, stage);
+    assert.equal(result.reason, reason, stage);
+    assert.equal(h.constructed(), 0, stage);
+    assert.equal(isBeforeTransportRefusal(result.startupError), proven, stage);
+    if (proven) {
+      assert.equal(result.startupError.code, 'ACP_TRUSTED_HOST_SELECTION_RETIRED', stage);
+      assert.equal(result.startupError.launchReason, reason, stage);
+      assert.match(result.startupError.message, /replaced by a new owner selection/u, stage);
+    }
+    assert.equal(registry.list().length, proven ? 0 : 1, stage);
+    if (stage === 'before launch') assert.equal(runtimeReads, 0, 'a retired selection never hashes the runtime');
+  }
+});
+
+test('missing, forged and expired selections are still denied without a launch', async t => {
+  const h = await selectionHarness(t);
+  const launch = (selection, extra = {}) => createTrustedHostTransportForSelection({ selection, routes: h.routes,
+    sessionId: 'session-denied', StdioJsonRpcTransport: h.Transport, workspaceClaim: worktree('/work/denied'), ...extra });
+  const current = h.select('turn-denied');
+  for (const selection of [null, undefined, { ...current }])
+    assert.equal((await launch(selection, { resolveCurrentSelection: () => current })).reason, 'no-selection');
+  const expired = await launch(current, { now: () => Number.MAX_SAFE_INTEGER });
+  assert.equal(expired.reason, 'selection-expired');
+  assert.equal(isBeforeTransportRefusal(expired.startupError), true);
+  assert.equal(h.constructed(), 0);
 });
 
 test('a launch waiting for a shared checkout peer is refused before any spawn when the wait does not end well', async t => {

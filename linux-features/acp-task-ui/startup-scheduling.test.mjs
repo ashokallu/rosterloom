@@ -12,6 +12,7 @@ import { createTrustedHostRoutes, createTrustedHostSelection, trustedWorkspaceId
 import { createCodexTrustedHostRuntimeDescriptor } from "./host-codex-runtime.mjs";
 import { createChildTaskStore as createJournalChildTaskStore } from "./child-task-store-v2.mjs";
 import { mintTrustedHostRuntimeDescriptor, registerTrustedHostRuntimeRoute } from "./host-trusted-host-launch.mjs";
+import { TESTED_ACP_VERSIONS } from "./host-system-runtime.mjs";
 import { createAcpChildTaskRouter, createDesktopStartupPacer, currentCheckoutSourceCapability } from "./host-runtime.mjs";
 
 const turn = () => new Promise(resolve => setImmediate(resolve));
@@ -239,7 +240,9 @@ export function createAcpChildTaskHost(options) {
   ];
   for (const [file, kind, label, name] of candidates) {
     await put(`host-${file}-candidate.mjs`, `export async function describe${name}Candidate() {
-      return ${JSON.stringify({kind, label, eligible:false, status:"not-ready",reason:"fixture",components:{adapter:{},cli:{},server:{}}})};
+      const row = ${JSON.stringify({kind, label, eligible:false, status:"not-ready",reason:"fixture",components:{adapter:{},cli:{},server:{}}})};
+      const installedVersion = ${access}.cliVersions?.[row.kind];
+      return installedVersion ? {...row, components:{...row.components, cli:{installedVersion}}} : row;
     }`);
   }
   for (const [file, kind, factory] of [
@@ -263,6 +266,7 @@ export function createAcpChildTaskHost(options) {
         createConfinedTransport: async () => { throw Error('fixture uses trusted host'); },
         trustedHostRuntimeDescriptor: async ({ fresh = false } = {}) => {
           ${access}.codexDescriptorCalls = (${access}.codexDescriptorCalls || []).concat([fresh]);
+          ${access}.codexEvents = (${access}.codexEvents || []).concat([fresh ? 'trusted-host:fresh' : 'trusted-host:cached']);
           const descriptor = typeof ${access}.codexDescriptor === 'function'
             ? ${access}.codexDescriptor({ fresh }) : ${access}.codexDescriptor;
           return descriptor ? { ok: true, descriptor } : { ok: false, reason: 'fixture' };
@@ -284,13 +288,22 @@ export function createAcpChildTaskHost(options) {
       return {
         kind: 'codex-acp', label: 'Codex CLI', trustedHost: true, trustedHostTargetModes: ['read-only'],
         readOnlyRole: { roleId: 'codex-readonly-contributor', admittedBy: 'fixture' },
+        get inventoryRuntimeRevision() {
+          return ${access}.codexInventoryRuntimeRevision ?? undefined;
+        },
         readinessCheck: async context => {
           ${access}.codexReadinessCalls = (${access}.codexReadinessCalls || []).concat([context?.fresh === true]);
+          ${access}.codexEvents = (${access}.codexEvents || []).concat([context?.fresh === true ? 'readiness:fresh' : 'readiness:cached']);
           const value = typeof ${access}.codexReadiness === 'function'
             ? ${access}.codexReadiness(context) : ${access}.codexReadiness;
           return value ?? fallback;
         },
-        discoverModelOptions: async () => ({ refreshed: true }),
+        discoverModelOptions: async options => {
+          ${access}.codexDiscoveryCalls = (${access}.codexDiscoveryCalls || 0) + 1;
+          ${access}.codexEvents = (${access}.codexEvents || []).concat(['discover']);
+          return typeof ${access}.codexDiscover === 'function'
+            ? ${access}.codexDiscover(options) : { refreshed: true };
+        },
         resolveTarget: async ({ projectRoot }) => ({ target: projectRoot ?? '/workspace' }),
         createSession: async () => { throw Error('must resume existing provider session'); },
         resumeSession: async args => {
@@ -495,17 +508,30 @@ export function createAcpChildTaskHost(options) {
   if (deepseekReady !== null) {
     await put("host-deepseek-candidate.mjs", `export async function describeDeepSeekCandidate() {
       return {kind:'deepseek',label:'DeepSeek Harness',eligible:false,status:'not-ready',components:{adapter:{},cli:{},server:{}}}; }`);
-    await put("host-deepseek-runtime.mjs", `export function createDeepSeekRuntime() {return {
+    await put("host-deepseek-runtime.mjs", `export function createDeepSeekRuntime() {
+      // The launch last observed, or null once its profile changed since.
+      let launch = null;
+      return {
       verifyRuntime: async () => { ${access}.deepseekChecks = (${access}.deepseekChecks || 0) + 1;
         return ${access}.deepseekAvailable ? {eligible:true, runtimeRevision:'d'.repeat(64)}
           : {eligible:false, reason:'fixture runtime unavailable'}; },
-      trustedHostRuntimeDescriptor: async (options = {}) => {
-        if (options.teamwork) return {ok:false, reason:"teamwork-unavailable"};
+      // One batch answers every requested teamwork mode, as the real runtime does.
+      async trustedHostRuntimeDescriptors({fresh = false, teamworkModes = [false, true]} = {}) {
         ${access}.deepseekDescriptorReads = (${access}.deepseekDescriptorReads || 0) + 1;
+        (${access}.deepseekDescriptorFresh ||= []).push(fresh);
         if (${access}.deepseekDescriptorWait) await ${access}.deepseekDescriptorWait();
-        return ${access}.deepseekDescriptor ? ({ok:true,descriptor:${access}.deepseekDescriptor})
-          : ({ok:false,reason:'fixture'});
+        const descriptor = ${access}.deepseekDescriptor;
+        launch = descriptor?.runtimeDigest ?? null;
+        return new Map(teamworkModes.map(mode => [mode, mode ? {ok:false, reason:'teamwork-unavailable'}
+          : descriptor ? {ok:true, descriptor, launchDigest:launch} : {ok:false, reason:'fixture'}]));
       },
+      async trustedHostRuntimeDescriptor({fresh = false, teamwork = false} = {}) {
+        return (await this.trustedHostRuntimeDescriptors({fresh, teamworkModes:[teamwork]})).get(teamwork);
+      },
+      async recheckTrustedHostProfile() {
+        if (launch !== ${access}.deepseekDescriptor?.runtimeDigest) launch = null;
+      },
+      get trustedHostLaunchDigest() { return ${access}.deepseekLaunchDrifted ? null : launch; },
       shutdown: async () => ({confirmedEmpty:true})}; }`);
     await put("host-deepseek-adapter.mjs", `export async function createDeepSeekAdapter(options) {
       ${access}.deepseekEager = options.eagerStartupDiscovery;
@@ -528,7 +554,7 @@ export function createAcpChildTaskHost(options) {
         if (${access}.piFailAll || (${access}.piFailProviders||[]).includes(providerId))
           return {eligible:false,reason:'fixture provider unavailable'};
         return {eligible:true,runtimeRevision:'e'.repeat(64)};
-      }, ${piHost ? `trustedHostRuntimeDescriptor:async()=>{${access}.piDescriptorProviders=(${access}.piDescriptorProviders||[]).concat(providerId);
+      }, ${piHost ? `trustedHostRuntimeDescriptor:async({fresh=false}={})=>{(${access}.piDescriptorFresh||=[]).push(fresh);${access}.piDescriptorProviders=(${access}.piDescriptorProviders||[]).concat(providerId);
         if (${access}.piDescriptorWait) await ${access}.piDescriptorWait();
         return {ok:true,descriptor:${access}.piDescriptor};},` : ''} shutdown:async()=>({confirmedEmpty:true})}; }`);
     await put('host-pi-api-key-adapter.mjs', `export async function createPiExtendedMultiReadOnlyAdapter(options) {
@@ -1043,18 +1069,23 @@ test('diagnostic router does not open the live approval or readiness stores', as
 });
 
 test('saved agent families start before unselected families without increasing the concurrency limit', async () => {
-  const fixture = await startupFixture();
+  // Five families whose checks block, so one must wait for a slot.
+  const blocking = ['grok-build', 'qwen-code', 'claude-code', 'codex-acp', 'agy'];
+  const fixture = await startupFixture({ qwenReady: true });
   let router;
   try {
     router = await fixture.create({ startupPriorityKinds: ['grok-build'], startupPriorityGraceMs: 1000 });
-    await fixture.waitStarted(1);
-    assert.equal(fixture.state.started[0], 'grok-build');
+    await fixture.waitStarted(4);
+    await settle(50);
+    assert.deepEqual(fixture.state.started, blocking.slice(0, 4), 'the saved family is first and the fifth waits');
+    assert.equal(fixture.state.active, 4);
     const rows = (await readFile(path.join(fixture.dir, 'council-startup-timings.jsonl'), 'utf8'))
       .trim().split('\n').map(JSON.parse).filter(row => row.phase === 'family-begin');
     assert.equal(rows[0].kind, 'grok-build', 'selected work is scheduled first');
     assert.ok(rows.length >= 4, 'unused slots start other families without a fixed delay');
     fixture.state.releases.get('grok-build')();
     await fixture.waitStarted(5);
+    assert.deepEqual(fixture.state.started, blocking, 'a settled family frees exactly one slot');
     assert.equal(fixture.state.maximum, 4);
   } finally {
     if (router) {
@@ -1062,6 +1093,28 @@ test('saved agent families start before unselected families without increasing t
       assert.equal((await router.shutdown()).confirmedEmpty, true);
     }
     await fixture.close();
+  }
+});
+
+test('a saved agent starts only when its project enables it', async () => {
+  for (const [grok, expected] of [['disabled', ['claude-code', 'codex-acp']],
+    ['paused', ['claude-code', 'codex-acp']], ['enabled', ['grok-build', 'claude-code', 'codex-acp']]]) {
+    const fixture = await startupFixture();
+    let router;
+    try {
+      const projectRoot = await realpath(fixture.dir);
+      await writeAgentConfig(projectRoot, { 'grok-build': grok, 'claude-code': 'enabled', 'codex-acp': 'enabled' });
+      router = await fixture.create({ projectRoot, startupPriorityKinds: ['grok-build'] });
+      await fixture.waitStarted(expected.length);
+      await settle(50);
+      assert.deepEqual(fixture.state.started, expected, `saved agent ${grok}`);
+    } finally {
+      if (router) {
+        await fixture.finish(router);
+        assert.equal((await router.shutdown()).confirmedEmpty, true);
+      }
+      await fixture.close();
+    }
   }
 });
 
@@ -1134,11 +1187,11 @@ test('Pi host projection removes ready dynamic providers from unavailable provid
   } finally { await fixture.close(); }
 });
 
-async function preparePiHostDescriptor(fixture) {
+async function preparePiHostDescriptor(fixture, args = ['--version']) {
   const command = await realpath('/usr/bin/node');
   const digest = createHash('sha256').update(await readFile(command)).digest('hex');
   const minted = mintTrustedHostRuntimeDescriptor({ agentKind: 'pi', command,
-    args: ['--version'], cwd: await realpath(fixture.dir), env: { PATH: '/usr/bin:/bin' },
+    args, cwd: await realpath(fixture.dir), env: { PATH: '/usr/bin:/bin' },
     executableSha256: digest, dependencyClosureDigest: 'c'.repeat(64) });
   assert.equal(minted.ok, true, minted.reason);
   fixture.state.piDescriptor = minted.descriptor;
@@ -1171,8 +1224,22 @@ test('Pi host registration recovers after providers become ready on refresh', as
     assert.equal((await router.route('refreshAgentModels', { kind: 'pi' })).ok, true);
     assert.equal(fixture.state.hostRoutes.list().filter(route => route.kind === 'pi').length, 1);
     assert.equal(fixture.state.piDescriptorProviders.length, 1);
+    const registered = fixture.state.hostRoutes.get('pi-trusted-host');
+
     assert.equal((await router.route('refreshAgentModels', { kind: 'pi' })).ok, true);
-    assert.equal(fixture.state.piDescriptorProviders.length, 1, 'refresh does not duplicate host verification');
+    assert.deepEqual(fixture.state.piDescriptorFresh, [true, true], 'each refresh verifies the host once, and fresh');
+    assert.equal(fixture.state.hostRoutes.get('pi-trusted-host'), registered, 'an unchanged runtime keeps its route');
+
+    await preparePiHostDescriptor(fixture, ['--updated']);
+    assert.equal((await router.route('refreshAgentModels', { kind: 'pi' })).ok, true);
+    const updated = fixture.state.piDescriptor.runtimeDigest;
+    assert.notEqual(updated, registered.runtimeDigest);
+    assert.equal(fixture.state.hostRoutes.get('pi-trusted-host').runtimeDigest, updated);
+
+    fixture.state.piDescriptor = null;
+    await router.route('refreshAgentModels', { kind: 'pi' });
+    assert.deepEqual(fixture.state.hostRoutes.list().filter(route => route.kind === 'pi').map(route => route.runtimeDigest),
+      [updated], 'an unproved runtime never replaces or duplicates the route');
     assert.equal((await router.shutdown()).confirmedEmpty, true);
   } finally { await fixture.close(); }
 });
@@ -1197,7 +1264,8 @@ test('Pi refresh waits for startup registration instead of repeating it', async 
     await fixture.finish(router);
     assert.equal((await router.route('refreshAgentModels', { kind: 'pi' })).ok, true);
     assert.equal(fixture.state.hostRoutes.list().filter(route => route.kind === 'pi').length, 1);
-    assert.equal(fixture.state.piDescriptorProviders.length, 1);
+    assert.deepEqual(fixture.state.piDescriptorFresh, [false, true],
+      'the refused refresh verified nothing; the later one verified once');
     assert.equal((await router.shutdown()).confirmedEmpty, true);
     stopped = true;
   } finally {
@@ -1605,8 +1673,15 @@ test('refreshing DeepSeek models replaces its registered trusted-host identity',
     assert.equal(refreshed.ok, true);
     assert.equal(fixture.state.hostRoutes.get('deepseek-trusted-host').runtimeDigest, updated.runtimeDigest);
     assert.ok(refreshed.json.trustedHostRoutesRevision > 0);
+    assert.equal(fixture.state.deepseekDescriptorFresh[0], false, 'startup may use the proof it just ran');
+    assert.equal(fixture.state.deepseekDescriptorFresh.at(-1), true, 'an explicit refresh verifies again');
     const newest = mintTrustedHostRuntimeDescriptor({ ...identity, args: ['--newest'] }).descriptor;
     fixture.state.deepseekDescriptor = newest;
+    fixture.state.deepseekLaunchDrifted = true;
+    await router.route('trustedHostRoutes', { refresh: true });
+    assert.equal(fixture.state.hostRoutes.get('deepseek-trusted-host').runtimeDigest, updated.runtimeDigest,
+      'a launch that changed after it was observed is never registered');
+    fixture.state.deepseekLaunchDrifted = false;
     assert.equal((await router.route('trustedHostRoutes', { refresh: true })).ok, true);
     assert.equal(fixture.state.hostRoutes.get('deepseek-trusted-host').runtimeDigest, newest.runtimeDigest);
     fixture.state.deepseekDescriptor = old;
@@ -1662,9 +1737,10 @@ test('concurrent DeepSeek grant preparations share one route refresh', async () 
   try {
     const command = await realpath('/usr/bin/node');
     const digest = createHash('sha256').update(await readFile(command)).digest('hex');
-    const descriptor = mintTrustedHostRuntimeDescriptor({ agentKind: 'deepseek', command,
-      args: ['--fixture'], cwd: await realpath(fixture.dir), env: { PATH: '/usr/bin:/bin' },
-      executableSha256: digest, dependencyClosureDigest: 'd'.repeat(64) }).descriptor;
+    const identity = { agentKind: 'deepseek', command, args: ['--fixture'], cwd: await realpath(fixture.dir),
+      env: { PATH: '/usr/bin:/bin' }, executableSha256: digest, dependencyClosureDigest: 'd'.repeat(64) };
+    const descriptor = mintTrustedHostRuntimeDescriptor(identity).descriptor;
+    const updated = mintTrustedHostRuntimeDescriptor({ ...identity, args: ['--new-profile'] }).descriptor;
     fixture.state.deepseekDescriptor = descriptor;
     const router = await fixture.create({ startupPriorityKinds: ['deepseek'] });
     await fixture.waitRegistered('deepseek');
@@ -1676,6 +1752,10 @@ test('concurrent DeepSeek grant preparations share one route refresh', async () 
     const request = { agentKinds: ['deepseek'], trustedHosts: [{ agentKind: 'deepseek',
       modelId: 'fixture-model', effortId: 'max', accessMode: 'trusted-full-host',
       routeId: 'deepseek-trusted-host' }] };
+    assert.equal((await router.route('prepareGrant', request)).ok, true);
+    assert.equal(fixture.state.deepseekDescriptorReads, baseline, 'an unchanged launch keeps its verified route');
+
+    fixture.state.deepseekDescriptor = updated;
     const first = router.route('prepareGrant', request);
     const second = router.route('prepareGrant', request);
     await fixture.waitForHostCondition(() => typeof release === 'function');
@@ -1683,6 +1763,7 @@ test('concurrent DeepSeek grant preparations share one route refresh', async () 
     const results = await Promise.all([first, second]);
     assert.ok(results.every(result => result.ok === true));
     assert.equal(fixture.state.deepseekDescriptorReads - baseline, 1);
+    assert.equal(fixture.state.preparedDeepseekDigest, updated.runtimeDigest);
     fixture.state.deepseekDescriptorWait = null;
     await fixture.finish(router);
     assert.equal((await router.shutdown()).confirmedEmpty, true);
@@ -1959,7 +2040,7 @@ test('OpenCode cold startup with no route still materializes the first valid pro
   }
 });
 
-test('OpenCode cold startup materializes the first projectless provider on its first check', async () => {
+test('OpenCode cold startup materializes the first projectless provider on its first explicit check', async () => {
   const { fixture, projectA } = await openCodeHostFixture();
   let router;
   try {
@@ -1971,18 +2052,27 @@ test('OpenCode cold startup materializes the first projectless provider on its f
     await fixture.finish(router);
     assert.equal(fixture.state.registrations.includes('opencode'), false);
 
-    const first = await router.route('eligibleAgents', { projectRoot: null, kind: 'opencode' });
-    const row = openCodeRow(first);
+    const passive = openCodeRow(await router.route('eligibleAgents', { projectRoot: null, kind: 'opencode' }));
+    assert.equal(passive.eligible, false);
+    assert.equal(passive.status, 'projectless-check-required');
+    assert.deepEqual(passive.modelOptions, []);
+    assert.equal(fixture.state.registrations.includes('opencode'), false, 'listing agents never launches one');
+
+    // The action behind the projectless Check eligibility button.
+    const check = () => router.route('checkProjectlessAgentWithRefresh', { projectRoot: null, kind: 'opencode' });
+    const unversioned = await check();
+    assert.equal(unversioned.json.agent.eligible, false);
+    assert.match(unversioned.json.agent.reason, /CLI version is unavailable/u);
+    assert.equal(fixture.state.registrations.includes('opencode'), false, 'a refused CLI is never launched');
+
+    fixture.state.cliVersions = { opencode: TESTED_ACP_VERSIONS.opencode.cli };
+    const first = await check();
+    assert.equal(first.ok, true, first.error);
+    const row = first.json.agent;
     assert.ok(row, 'the projectless first check reports an OpenCode row');
     assert.equal(row.eligible, true, row.reason);
     assert.deepEqual(row.modelOptions.map(model => model.id), ['owner-provider/projectless-model']);
-    // A projectless configuration enables every agent kind, so the first check
-    // starts the remaining families. Release their synthetic proofs before the
-    // router waits for them at shutdown.
-    for (let attempt = 0; attempt < 200; attempt += 1) {
-      for (const release of fixture.state.releases.values()) release();
-      await turn();
-    }
+    assert.deepEqual(fixture.state.started.filter(kind => kind !== 'opencode'), [], 'the check starts only its own agent');
   } finally {
     if (router) await router.shutdown().catch(() => {});
     await fixture.close();
@@ -2338,6 +2428,163 @@ test('OpenCode genuine provider absence stays truthful and is not retried', asyn
       'a settled provider-free configuration must not keep spawning the CLI');
   } finally {
     if (router) await router.shutdown().catch(() => {});
+    await fixture.close();
+  }
+});
+
+async function codexRetryProbeFixture() {
+  const fixture = await startupFixture({ codexReady: true, codexHost: true, realHostService: true });
+  const projectDir = path.join(fixture.dir, 'project');
+  await mkdir(projectDir);
+  const nodePath = await realpath(process.execPath);
+  const nodeDigest = createHash('sha256').update(await readFile(nodePath)).digest('hex');
+  const models = [{ id: 'gpt-5.4-mini', label: 'GPT-5.4 Mini', effortOptions: [{ id: 'high', label: 'High' }] }];
+  const catalogRevision = createHash('sha256').update(JSON.stringify(models)).digest('hex');
+  const makeDescriptor = (tag, rev) => createCodexTrustedHostRuntimeDescriptor({
+    proof: {
+      prerequisitesVerified: true, sourceDigest: '1'.repeat(64),
+      systemIdentityDigest: createHash('sha256').update(tag).digest('hex'),
+      runtimeRevision: rev, adapterVersion: '1.0.0', cliVersion: tag,
+      nodeVersion: process.version, nodeSha256: nodeDigest,
+    },
+    files: {
+      root: projectDir, node: nodePath, adapter: path.join(projectDir, 'adapter.js'),
+      codex: path.join(projectDir, `codex-${tag}`),
+      adapterSha256: '2'.repeat(64),
+      cliSha256: createHash('sha256').update(`cli-${tag}`).digest('hex'),
+    },
+    home: fixture.dir,
+    systemEnv: { PATH: '/usr/bin:/bin' },
+  });
+  const makeReadiness = rev => ({
+    eligible: true, status: 'ready', runtimeRevision: rev, catalogRevision,
+    runtimeIdentityVerified: true, confinementVerified: true, modelOptions: models,
+    modelDiscovery: { source: 'acp-session-config', observedAt: new Date().toISOString() },
+  });
+  return { fixture, projectDir, makeDescriptor, makeReadiness };
+}
+
+test('warm project retry runs one discovery, one post-discovery fresh readiness, and one trusted-host refresh', async () => {
+  const { fixture, projectDir, makeDescriptor, makeReadiness } = await codexRetryProbeFixture();
+  let router;
+  try {
+    const rev1 = 'a'.repeat(64);
+    const desc1 = makeDescriptor('0.1.0', rev1);
+    fixture.state.codexDescriptor = desc1;
+    fixture.state.codexReadiness = makeReadiness(rev1);
+    fixture.state.codexInventoryRuntimeRevision = rev1;
+    router = await fixture.create({ projectRoot: projectDir, startupPriorityKinds: ['codex-acp'], paceDesktopStartup: true });
+    await fixture.waitForHostCondition(() => fixture.state.releases.has('codex-acp'));
+    fixture.state.releases.get('codex-acp')();
+    await fixture.waitRegistered('codex-acp');
+    await fixture.waitForHostCondition(() =>
+      fixture.state.hostRoutes.get('codex-acp-trusted-host')?.runtimeDigest === desc1.runtimeDigest &&
+      (fixture.state.codexDiscoveryCalls ?? 0) >= 1 &&
+      (fixture.state.codexReadinessCalls?.length ?? 0) >= 1);
+
+    // Reset probe counters after startup settles so we isolate the single warm retry click.
+    fixture.state.codexDiscoveryCalls = 0;
+    fixture.state.codexReadinessCalls = [];
+    fixture.state.codexDescriptorCalls = [];
+    fixture.state.codexEvents = [];
+
+    const retried = await router.route('eligibleAgents', { projectRoot: projectDir, kind: 'codex-acp', retry: true });
+    assert.equal(retried.ok, true, retried.error);
+    assert.equal(retried.json.agents.find(row => row.kind === 'codex-acp')?.eligible, true);
+    assert.equal(retried.json.agents.find(row => row.kind === 'codex-acp')?.runtimeRevision, rev1);
+    assert.equal(fixture.state.hostRoutes.get('codex-acp-trusted-host')?.runtimeDigest, desc1.runtimeDigest);
+    assert.equal(fixture.state.codexDiscoveryCalls, 1);
+    assert.deepEqual(fixture.state.codexReadinessCalls, [true]);
+    assert.deepEqual(fixture.state.codexDescriptorCalls, [true]);
+    assert.deepEqual(fixture.state.codexEvents, ['discover', 'readiness:fresh', 'trusted-host:fresh']);
+  } finally {
+    if (router) { await fixture.finish(router); await router.shutdown(); }
+    await fixture.close();
+  }
+});
+
+test('cold project retry runs one startup verification, one discovery, one fresh readiness, and one trusted-host refresh', async () => {
+  const { fixture, projectDir, makeDescriptor, makeReadiness } = await codexRetryProbeFixture();
+  let router;
+  try {
+    const rev1 = 'a'.repeat(64);
+    const desc1 = makeDescriptor('0.1.0', rev1);
+    fixture.state.codexDescriptor = desc1;
+    fixture.state.codexReadiness = makeReadiness(rev1);
+    fixture.state.codexInventoryRuntimeRevision = rev1;
+    // Start with paceDesktopStartup and no startupPriorityKinds: codex-acp starts cold.
+    router = await fixture.create({ projectRoot: projectDir, paceDesktopStartup: true });
+    const initial = await router.route('eligibleAgents', { projectRoot: projectDir, preferCached: true });
+    assert.equal(initial.ok, true, initial.error);
+    assert.equal(initial.json.agents.find(row => row.kind === 'codex-acp')?.status, 'project-check-required');
+    assert.equal(fixture.state.codexDiscoveryCalls ?? 0, 0);
+    assert.equal(fixture.state.codexReadinessCalls?.length ?? 0, 0);
+    assert.equal(fixture.state.codexDescriptorCalls?.length ?? 0, 0);
+
+    fixture.state.codexEvents = [];
+    const retryPromise = router.route('eligibleAgents', { projectRoot: projectDir, kind: 'codex-acp', retry: true });
+    await fixture.waitForHostCondition(() => fixture.state.releases.has('codex-acp'));
+    fixture.state.releases.get('codex-acp')();
+    const retried = await retryPromise;
+    assert.equal(retried.ok, true, retried.error);
+    assert.equal(retried.json.agents.find(row => row.kind === 'codex-acp')?.eligible, true);
+    assert.equal(fixture.state.hostRoutes.get('codex-acp-trusted-host')?.runtimeDigest, desc1.runtimeDigest);
+    assert.equal(fixture.state.codexDiscoveryCalls, 1);
+    assert.deepEqual(fixture.state.codexReadinessCalls, [true]);
+    assert.deepEqual(fixture.state.codexDescriptorCalls, [true]);
+    assert.deepEqual(fixture.state.codexEvents, ['discover', 'readiness:fresh', 'trusted-host:fresh']);
+  } finally {
+    if (router) { await fixture.finish(router); await router.shutdown(); }
+    await fixture.close();
+  }
+});
+
+test('project retry forces a fresh readiness recheck when trusted-host route digest or runtime revision changes', async () => {
+  const { fixture, projectDir, makeDescriptor, makeReadiness } = await codexRetryProbeFixture();
+  let router;
+  try {
+    const rev1 = 'a'.repeat(64);
+    const rev2 = 'b'.repeat(64);
+    const desc1 = makeDescriptor('0.1.0', rev1);
+    const desc2 = makeDescriptor('0.2.0', rev2);
+    fixture.state.codexDescriptor = desc1;
+    fixture.state.codexReadiness = makeReadiness(rev1);
+    fixture.state.codexInventoryRuntimeRevision = rev1;
+    router = await fixture.create({ projectRoot: projectDir, startupPriorityKinds: ['codex-acp'], paceDesktopStartup: true });
+    await fixture.waitForHostCondition(() => fixture.state.releases.has('codex-acp'));
+    fixture.state.releases.get('codex-acp')();
+    await fixture.waitRegistered('codex-acp');
+    await fixture.waitForHostCondition(() =>
+      fixture.state.hostRoutes.get('codex-acp-trusted-host')?.runtimeDigest === desc1.runtimeDigest &&
+      (fixture.state.codexDiscoveryCalls ?? 0) >= 1 &&
+      (fixture.state.codexReadinessCalls?.length ?? 0) >= 1);
+
+    // Simulate runtime upgrade occurring after refreshAgentModels's readiness check
+    // and observed during the trusted-host route refresh: retry must not reuse rev1.
+    fixture.state.codexDiscoveryCalls = 0;
+    fixture.state.codexReadinessCalls = [];
+    fixture.state.codexDescriptorCalls = [];
+    let readinessStep = 0;
+    fixture.state.codexReadiness = () => {
+      readinessStep += 1;
+      return makeReadiness(readinessStep === 1 ? rev1 : rev2);
+    };
+    fixture.state.codexDescriptor = () => {
+      fixture.state.codexInventoryRuntimeRevision = rev2;
+      return desc2;
+    };
+
+    const retried = await router.route('eligibleAgents', { projectRoot: projectDir, kind: 'codex-acp', retry: true });
+    assert.equal(retried.ok, true, retried.error);
+    const row = retried.json.agents.find(agent => agent.kind === 'codex-acp');
+    assert.equal(row?.eligible, true);
+    assert.equal(row?.runtimeRevision, rev2);
+    assert.equal(fixture.state.hostRoutes.get('codex-acp-trusted-host')?.runtimeDigest, desc2.runtimeDigest);
+    assert.equal(fixture.state.codexDiscoveryCalls, 1);
+    assert.deepEqual(fixture.state.codexDescriptorCalls, [true]);
+    assert.deepEqual(fixture.state.codexReadinessCalls, [true, true]);
+  } finally {
+    if (router) { await fixture.finish(router); await router.shutdown(); }
     await fixture.close();
   }
 });
