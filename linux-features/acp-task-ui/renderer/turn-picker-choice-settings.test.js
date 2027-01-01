@@ -6005,3 +6005,170 @@ test("a failed preference save stays visible when newer inventory arrives", asyn
   assert.match(autoError(card()).textContent, /synthetic save failure/);
   assert.deepEqual(state.reads, reads);
 });
+
+// Saved current-checkout and isolated choices for one model and effort, for
+// several agents at once. Earlier builds cut each saved access list at 64.
+const PAIR_KINDS = ["codex-acp", "deepseek", "claude-code", "mcode"];
+const PAIR_TARGETS = ["current-branch", "isolated-worktree"];
+const pairKey = (kind, index) => JSON.stringify([kind, "gpt-fast", "high", ...(index ? ["c" + index] : [])]);
+const pairAgents = (capabilities = {}) => PAIR_KINDS.map(kind =>
+  ({ ...accessAgent(capabilities[kind]), kind, label: kind }));
+const pairRoutes = (kinds = PAIR_KINDS) => kinds.map(kind =>
+  ({ ...accessRoute, agentKind: kind, routeId: kind === "deepseek" ? "deepseek-trusted-host" : kind + "-trusted-host" }));
+const leftovers = (count, value) => Array.from({ length: count }, (_, index) =>
+  [JSON.stringify(["retired-agent", "model-" + index, "high"]), value]);
+function pairStorage({ cut = true, targets = PAIR_TARGETS, kept = ["claude-code", "mcode"], drafts = true, roles = null,
+  consent = true } = {}) {
+  const choice = (target, index) => ({ providerId: "", modelId: "gpt-fast", effortId: "high",
+    accessMode: "trusted-full-host", targetMode: target, catalogRevision: REVISION, runtimeRevision: REVISION,
+    ...(index ? { choiceId: "c" + index } : {}) });
+  const list = (value, leftover) => [...leftovers(cut ? 64 - kept.length : 0, leftover),
+    ...kept.map(kind => [pairKey(kind, 0), value(kind)])];
+  const preferences = roles && { version: 1, revision: councilReply([]).turnPolicy.revision, rankWorkhorses: false,
+    newPlanningTask: false, parallelAgents: Object.fromEntries(Object.keys(councilReply([]).turnPolicy.roles)
+      .map(role => [role, role === "workhorse" ? 1 : 0])),
+    selectedMembers: Object.fromEntries(Object.keys(councilReply([]).turnPolicy.roles)
+      .map(role => [role, role === "workhorse" ? roles : []])) };
+  const draft = { savedAt: Date.now(), selected: PAIR_KINDS, projectRoot: ROOT,
+    configs: PAIR_KINDS.map(kind => [kind, { ...choice(targets[0], 0), alternatives: [choice(targets[1], 1)] }]),
+    writePreferences: consent ? PAIR_KINDS.flatMap(kind => [[pairKey(kind, 0), true], [pairKey(kind, 1), true]]) : [],
+    ...(preferences ? { turnPolicy: councilReply([]).turnPolicy, councilPreferences: preferences, projectRoleSeats: [],
+      councilSelectionScope: "task" } : {}) };
+  return memoryStorage({
+    [KEYS.access]: JSON.stringify({ version: 1, projectRoot: ROOT, withheldFolders: [], withheldOutputs: [],
+      writerTargets: list(() => targets[0], "read-only"),
+      trustedHostChoices: list(kind => kind + "-trusted-host", "retired-route"), assignedFolders: [], outputFolders: [] }),
+    ...(drafts ? { [KEYS.drafts]: JSON.stringify({ [TASK_ID]: draft }) } : {}),
+    ...(preferences ? { [KEYS.role]: JSON.stringify({ ...draft, writePreferences: [] }) } : {}),
+  });
+}
+const openPairs = (localStorage, { agents = pairAgents(), routes = pairRoutes(), projectRoot = ROOT, host = {}, globals = {} } = {}) =>
+  fixture({ agents, projectRoot, globals: { ...globals, localStorage, sessionStorage: memoryStorage() },
+    host: accessHost(routes, host) });
+const sentPairs = async f => JSON.parse(await sendGrant(f)).agentConfigs
+  .map(config => [config.kind, config.accessMode, config.targetMode]);
+const allPairs = PAIR_KINDS.flatMap(kind => PAIR_TARGETS.map(target => [kind, "trusted-full-host", target]));
+const pairSummaries = f => cardsIn(f.mount).flatMap(card =>
+  findAll(card, hasAttr("data-acp-choice-summary-workspace")).map(node => node.textContent));
+async function assertHeld(f, message) {
+  let prepared = 0;
+  f.bridge.prepareGrant = async () => { prepared += 1; throw new Error("stop after capture"); };
+  await f.picker.wrap(async () => {}, TASK_ID)().catch(() => {});
+  assert.equal(prepared, 0, message);
+}
+
+test("access lists cut by an earlier build keep each agent's exact current and isolated choices", async () => {
+  const storage = pairStorage();
+  const f = openPairs(storage);
+  await f.settle();
+  assert.equal(duplicateWarnings(f).length, 0);
+  assert.deepEqual(pairSummaries(f), PAIR_KINDS.flatMap(() =>
+    ["Request edits in the current checkout", "Request edits in an isolated worktree"]));
+  assert.deepEqual(await sentPairs(f), allPairs);
+
+  // Saving again keeps every choice, however many leftovers the draft carries.
+  await new Promise(resolve => setTimeout(resolve, 50));
+  await f.settle();
+  const saved = JSON.parse(storage.rows.get(KEYS.access));
+  for (const list of [saved.writerTargets, saved.trustedHostChoices]) {
+    assert.ok(list.length > 64);
+    for (const kind of PAIR_KINDS) for (const index of [0, 1])
+      assert.ok(list.some(pair => pair[0] === pairKey(kind, index)), pairKey(kind, index));
+  }
+  const again = openPairs(memoryStorage(Object.fromEntries(storage.rows)));
+  await again.settle();
+  assert.deepEqual(await sentPairs(again), allPairs);
+});
+
+test("saved access that no cut explains is held, never narrowed, moved or restored", async () => {
+  const f = openPairs(pairStorage({ cut: false }));
+  await f.settle();
+  assert.equal(duplicateWarnings(f).length, 0, "two held choices are not a duplicate");
+  const summaries = pairSummaries(f);
+  assert.equal(summaries.filter(text => text === "Choose a workspace").length, 6);
+  assert.equal(summaries.some(text => /isolated worktree/.test(text)), false, "no workspace is inferred");
+  await assertHeld(f, "Send waits for the missing workspace choices");
+});
+
+test("a trusted choice without its route never borrows a sibling's route", async () => {
+  const storage = pairStorage({ cut: false });
+  const access = JSON.parse(storage.rows.get(KEYS.access));
+  access.writerTargets = PAIR_KINDS.flatMap(kind => PAIR_TARGETS.map((target, index) => [pairKey(kind, index), target]));
+  access.trustedHostChoices = PAIR_KINDS.map(kind => [pairKey(kind, 0), kind + "-trusted-host"]);
+  storage.rows.set(KEYS.access, JSON.stringify(access));
+  const f = openPairs(storage);
+  await f.settle();
+  await assertHeld(f, "each trusted choice needs its own route");
+});
+
+test("a partial catalog keeps saved pairs and fresh capabilities make them sendable again", async () => {
+  const unready = { nativeCurrentBranch: false, isolatedWorktree: false }, document = eventDocument();
+  const f = openPairs(pairStorage(), { globals: { document }, routes: pairRoutes(["codex-acp", "deepseek"]),
+    agents: pairAgents({ "claude-code": unready, mcode: unready }) });
+  await f.settle();
+  assert.equal(duplicateWarnings(f).length, 0);
+  assert.deepEqual(pairSummaries(f).slice(0, 4), ["Request edits in the current checkout",
+    "Request edits in an isolated worktree", "Request edits in the current checkout", "Request edits in an isolated worktree"]);
+  assert.equal(pairSummaries(f).slice(4).every(text => /unavailable/.test(text)), true);
+  await assertHeld(f, "unavailable targets are not replaced");
+
+  const fresh = "b".repeat(64);
+  f.bridge.agents = pairAgents().map(agent => ({ ...agent, catalogRevision: fresh, runtimeRevision: fresh }));
+  f.bridge.trustedHostRoutes = accessHost(pairRoutes()).trustedHostRoutes;
+  f.bridge.agentInventoryObservedAtMs = Date.now() + 1000;
+  f.bridge.trustedHostRoutesRevision = 1;
+  document.dispatchEvent({ type: "codex-acp-inventory-change" });
+  await f.settle(); await f.settle();
+  assert.deepEqual(await sentPairs(f), allPairs);
+});
+
+test("identical saved choices are still a real duplicate for every agent", async () => {
+  for (const target of PAIR_TARGETS) {
+    const f = openPairs(pairStorage({ targets: [target, target] }));
+    await f.settle();
+    assert.equal(duplicateWarnings(f).length, PAIR_KINDS.length, target);
+    await assertHeld(f, "Send refuses identical choices");
+  }
+});
+
+test("durable roles restore both saved targets and refuse an unconfirmed one", async () => {
+  const member = (kind, targetMode) => ({ kind, modelId: "gpt-fast", effortId: "high",
+    accessMode: "trusted-full-host", targetMode });
+  const both = openPairs(pairStorage({ consent: false,
+    roles: PAIR_KINDS.flatMap(kind => PAIR_TARGETS.map(target => member(kind, target))) }));
+  await both.settle();
+  assert.deepEqual(await sentPairs(both), allPairs);
+  const one = openPairs(pairStorage({ consent: false, roles: PAIR_KINDS.map(kind => member(kind, "current-branch")) }));
+  await one.settle();
+  assert.deepEqual(pairSummaries(one), PAIR_KINDS.flatMap(() =>
+    ["Request edits in the current checkout", "Choose a workspace"]));
+  await assertHeld(one, "a target no saved role confirms stays held");
+});
+
+test("council notices name only settled, distinct access choices and end at a word", async () => {
+  const member = { kind: "codex-acp", modelId: "gpt-fast", effortId: "high", accessMode: "sandboxed", targetMode: "read-only" };
+  const host = { agentStates: Object.fromEntries(PAIR_KINDS.map(kind => [kind, "enabled"])),
+    projectCouncilPresence: async () => ({ present: true, gitCheckout: true }) };
+  const notices = async storage => {
+    const f = openPairs(storage, { host });
+    await f.settle();
+    return new Set(findAll(f.mount, node => /was saved as/.test(node.textContent || "") &&
+      !(node.children || []).some(child => /was saved as/.test(child.textContent || ""))).map(node => node.textContent));
+  };
+  const ready = [...await notices(pairStorage({ roles: [member] }))].join("\n");
+  assert.match(ready, /Available: Trusted full host · Request edits in the current checkout or Trusted full host · Request edits in an isolated worktree\. Select an exact choice in Council roles to include this assignment on Send\./);
+  const held = [...await notices(pairStorage({ cut: false, roles: [member] }))].join("\n");
+  assert.match(held, /No matching choice has its access and workspace set\./);
+  assert.doesNotMatch(held, /Available:/);
+});
+
+test("a draft saved for another project leaves no access on its choices", async () => {
+  const storage = pairStorage();
+  // Loading the picker rewrites the records without paths, as a restart sees them.
+  openPairs(storage);
+  const f = openPairs(memoryStorage(Object.fromEntries(storage.rows)), { projectRoot: "/srv/other-fixture/project" });
+  await f.settle();
+  assert.equal(duplicateWarnings(f).length, 0);
+  assert.deepEqual(pairSummaries(f), PAIR_KINDS.map(() => "Choose an access mode and workspace"));
+  await assertHeld(f, "another project's access is not reused");
+});

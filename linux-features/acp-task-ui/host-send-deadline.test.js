@@ -21,23 +21,64 @@ function find(root, predicate) {
   return null;
 }
 
+// Access is never preselected. Check Sandboxed and its read-only workspace on
+// the one rendered choice, through the same controls the owner uses.
+function chooseSandboxed(mount) {
+  const check = (root, name, value) => {
+    const input = () => find(root(), (n) => n.attributes?.[name] === value);
+    assert.ok(input(), `${name} offers ${value}`);
+    assert.equal(input().disabled, false, `${name} can select ${value}`);
+    input().checked = true; input().fire("change");
+    assert.equal(input()?.checked, true, `${name} keeps ${value} selected`);
+  };
+  check(() => mount, "data-acp-trusted-host-choice", "read-only");
+  check(() => find(mount, (n) => n.attributes?.["data-acp-mode-workspace"] === "sandboxed"),
+    "data-acp-writer-target-choice", "read-only");
+}
+
 function fixture() {
   const events = new Map();
   const document = { visibilityState: "visible", activeElement: null,
     addEventListener: (name, callback) => events.set(name, callback),
     dispatchEvent: (event) => events.get(event.type)?.(event),
-    createElement: (tag) => new Element(tag), createTextNode: (textContent) => ({ textContent }) };
+    createElement: (tag) => new Element(tag), createTextNode: (textContent) => ({ textContent, parentNode: null }) };
   class Element {
-    constructor(tag) { this.tagName = tag; this.children = []; this.attributes = {}; this.listeners = {}; this.isConnected = true; this.value = ""; this._text = ""; }
-    set textContent(text) { this._text = String(text); this.children = []; }
+    constructor(tag) {
+      // Tree links stay out of assertion diffs, which would otherwise walk them.
+      Object.defineProperties(this, {
+        parentNode: { value: null, writable: true, enumerable: false },
+        children: { value: [], writable: true, enumerable: false },
+      });
+      this.tagName = tag; this.attributes = {}; this.listeners = {}; this.style = {};
+      this.isConnected = true; this.disabled = false; this.value = ""; this._text = "";
+    }
+    set textContent(text) { this.replaceChildren(); this._text = String(text); }
     get textContent() { return this._text + this.children.map((n) => n.textContent).join(""); }
     setAttribute(name, value) { this.attributes[name] = value; }
     getAttribute(name) { return this.attributes[name] ?? null; }
-    appendChild(child) { this.children.push(child); return child; }
-    append(...children) { this.children.push(...children); }
-    replaceChildren(...children) { this._text = ""; this.children = children; }
+    hasAttribute(name) { return Object.hasOwn(this.attributes, name); }
+    removeAttribute(name) { delete this.attributes[name]; }
+    // A node has one parent, as in a real DOM: inserting it again moves it.
+    insertBefore(child, reference) {
+      child.parentNode?.removeChild(child);
+      const index = this.children.indexOf(reference);
+      this.children.splice(index === -1 ? this.children.length : index, 0, child);
+      child.parentNode = this;
+      return child;
+    }
+    appendChild(child) { return this.insertBefore(child, null); }
+    append(...children) { children.forEach((child) => this.appendChild(child)); }
+    removeChild(child) {
+      const index = this.children.indexOf(child);
+      if (index === -1) throw new Error("The node to be removed is not a child of this node");
+      this.children.splice(index, 1);
+      child.parentNode = null;
+      return child;
+    }
+    remove() { this.parentNode?.removeChild(this); }
+    replaceChildren(...children) { this._text = ""; for (const child of [...this.children]) this.removeChild(child); this.append(...children); }
     addEventListener(name, callback) { this.listeners[name] = callback; }
-    querySelector(tag) { return find(this, (n) => n.tagName === tag); }
+    querySelector(selector) { const name = /^\[([a-z0-9-]+)\]$/.exec(selector)?.[1]; return find(this, (n) => name ? n.attributes?.[name] !== undefined : n.tagName === selector); }
     querySelectorAll() { const nodes = []; const visit = (root) => { for (const child of root.children || []) { if (child.attributes?.["data-acp-focus"]) nodes.push(child); visit(child); } }; visit(this); return nodes; }
     contains(target) { return this === target || this.children.some((n) => n.contains?.(target)); }
     focus() { document.activeElement = this; }
@@ -57,6 +98,7 @@ function fixture() {
   // Controllable host: stalled by default, tests resolve manually.
   const calls = { prepare: 0, commit: 0, abort: [], submit: 0 };
   const deferred = { prepare: [], commit: [] };
+  const hostState = { stallAbort: false };
   const bridge = { agentInventoryReady: true, agentInventoryObservedAtMs: Date.now(),
     agents: [agent], eligibleAgents: [{ kind: "muse", label: "Muse" }],
     async refreshEligibleAgents() {},
@@ -68,7 +110,10 @@ function fixture() {
       calls.commit += 1;
       return new Promise((resolve, reject) => deferred.commit.push({ resolve, reject }));
     },
-    async abortGrant(request) { calls.abort.push(request); } };
+    abortGrant(request) {
+      calls.abort.push(request);
+      return hostState.stallAbort ? new Promise(() => {}) : Promise.resolve();
+    } };
   const context = { document, __codexLinuxAcpTaskUiBridge: bridge,
     setTimeout: fakeSetTimeout, clearTimeout: fakeClearTimeout,
     Event: class { constructor(type) { this.type = type; } },
@@ -88,7 +133,7 @@ function fixture() {
     while (deferred.commit.length) deferred.commit.shift().resolve(value);
   };
   const rejectCommit = (message = "host refused") => { const d = deferred.commit.shift(); d.reject(new Error(message)); };
-  return { mount, picker, select, send, calls, deferred, fireTimers, pendingTimers, resolvePrepare, resolveCommit, rejectCommit };
+  return { mount, picker, select, send, calls, deferred, hostState, fireTimers, pendingTimers, resolvePrepare, resolveCommit, rejectCommit };
 }
 
 const tick = () => new Promise(resolve => setTimeout(resolve, 0));
@@ -96,6 +141,7 @@ const tick = () => new Promise(resolve => setTimeout(resolve, 0));
 test("stalled council prepare times out without submitting, then a fresh Send succeeds", async () => {
   const f = fixture();
   f.select();
+  chooseSandboxed(f.mount);
   const first = f.send();
   const firstOutcome = first.then(() => "settled", (error) => "rejected:" + error.message);
   await tick();
@@ -114,7 +160,7 @@ test("stalled council prepare times out without submitting, then a fresh Send su
   assert.equal(f.calls.prepare, 2, "fresh Send prepares again");
   f.resolvePrepare("intent-2");
   await tick();
-  assert.ok(f.deferred.commit.length >= 0);
+  assert.equal(f.deferred.commit.length, 1, "the fresh Send reaches its commit");
   f.resolveCommit();
   assert.equal(await secondOutcome, "settled");
   assert.equal(f.calls.submit, 1);
@@ -124,6 +170,7 @@ test("stalled council prepare times out without submitting, then a fresh Send su
 test("late successful prepare is aborted after the timeout settles", async () => {
   const f = fixture();
   f.select();
+  chooseSandboxed(f.mount);
   const pending = f.send();
   const outcome = pending.then(() => "settled", (error) => "rejected:" + error.message);
   await tick();
@@ -141,6 +188,7 @@ test("late successful prepare is aborted after the timeout settles", async () =>
 test("stalled commit settles UNKNOWN, then reconciles a late success against thread/turn", async () => {
   const f = fixture();
   f.select();
+  chooseSandboxed(f.mount);
   const pending = f.send();
   await tick();
   f.resolvePrepare("intent-1");
@@ -163,6 +211,7 @@ test("stalled commit settles UNKNOWN, then reconciles a late success against thr
 test("late refused commit updates the note and aborts the intent", async () => {
   const f = fixture();
   f.select();
+  chooseSandboxed(f.mount);
   const pending = f.send();
   await tick();
   f.resolvePrepare("intent-1");
@@ -179,6 +228,7 @@ test("late refused commit updates the note and aborts the intent", async () => {
 test("a newer follow-up Send is never overwritten by the older late result", async () => {
   const f = fixture();
   f.select();
+  chooseSandboxed(f.mount);
   const first = f.send();
   await tick();
   f.resolvePrepare("intent-1");
@@ -193,10 +243,12 @@ test("a newer follow-up Send is never overwritten by the older late result", asy
   assert.equal(f.calls.prepare, 2);
   f.resolvePrepare("intent-2");
   await tick();
-  f.resolveCommit({ committed: true, threadId: "muse-picker", turnId: "picker-turn" });
+  assert.equal(f.deferred.commit.length, 2, "the older commit is still outstanding");
+  f.deferred.commit.pop().resolve({ committed: true, threadId: "muse-picker", turnId: "picker-turn" });
   assert.equal(await secondOutcome, "settled");
   assert.ok(f.mount.textContent.includes("ACP access granted"), "second Send owns the UI");
   // The older commit lands late and must be dropped as superseded.
+  assert.equal(f.deferred.commit.length, 1);
   f.resolveCommit({ committed: true, threadId: "muse-picker", turnId: "picker-turn" });
   await tick();
   assert.ok(f.mount.textContent.includes("ACP access granted"), "newer outcome is preserved");
@@ -206,7 +258,9 @@ test("a newer follow-up Send is never overwritten by the older late result", asy
 test("stalled cleanup abort never holds the composer's promise", async () => {
   const f = fixture();
   f.select();
+  chooseSandboxed(f.mount);
   // Stall the cleanup path: submit throws, then finally aborts.
+  f.hostState.stallAbort = true;
   let submitCalls = 0;
   const wrapped = f.picker.wrap(async () => { submitCalls += 1; throw new Error("submit failed"); }, "muse-picker");
   const pending = wrapped();
@@ -214,7 +268,9 @@ test("stalled cleanup abort never holds the composer's promise", async () => {
   await tick();
   f.resolvePrepare("intent-1");
   await tick();
+  assert.equal(submitCalls, 1);
+  assert.equal(f.calls.abort.length, 1, "cleanup asked the host to abort and is still waiting");
   f.fireTimers();
-  const settled = await outcome;
+  const settled = await Promise.race([outcome, tick().then(() => "still waiting")]);
   assert.ok(settled.startsWith("rejected:submit failed"), "composer settles despite stalled cleanup");
 });

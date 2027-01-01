@@ -34,6 +34,12 @@ function acpTurnPickerFactory() {
   var MAX_INACTIVE_TASK_DRAFTS = 16;
   var MAX_SAVED_ROLE_CHARS = 65536;
   var MAX_SAVED_AGENT_KINDS = 64;
+  // Access is kept per choice across every agent in a draft, so its records are
+  // bounded well above the 64 choices one agent or one Send can hold. Earlier
+  // builds cut each list at 64 and silently lost the rest at a restart.
+  var MAX_SAVED_ACCESS_ENTRIES = 1024;
+  var MAX_SAVED_ACCESS_CHARS = 1048576;
+  var LEGACY_SAVED_ACCESS_ENTRIES = 64;
   var DRAFT_CACHE_KEY = "codex-linux-acp-turn-picker-drafts-v1";
   var ROLE_DRAFT_PREFIX = "codex-linux-acp-role-preferences-v1:";
   var ACCESS_PREFERENCES_PREFIX = "codex-linux-acp-access-preferences-v1:";
@@ -797,6 +803,10 @@ function acpTurnPickerFactory() {
     if (state.writerTargets?.get(key) && state.writePreferences?.get(key) !== false &&
         assignedFolderFor(state, key) === null) return null;
     if (entry.targetMode !== undefined) {
+      // Consent for an edit whose saved target is missing is held for the
+      // owner's choice. It is never narrowed or moved to another workspace.
+      if (entry.targetMode !== "read-only" && assignedFolderFor(state, key) === null &&
+          state.writePreferences?.get(key) === true) return null;
       // An explicit write target with no surviving host/write map is stale.
       // Keep only the read-only pick; never restore a write out of a record.
       return "read-only";
@@ -857,6 +867,8 @@ function acpTurnPickerFactory() {
       // the owner to make an access choice.
       if (entryMode === null) return;
       var targetMode = state && kind ? choiceTargetMode(state, kind, entry, entryMode) : "read-only";
+      // The same goes for a choice still waiting for its workspace.
+      if (targetMode === null) return;
       var key = JSON.stringify([entry.modelId, entry.effortId, entryMode, targetMode]);
       if (seen.has(key)) pairs.push({ first: seen.get(key), second: entry, accessMode: entryMode, targetMode: targetMode });
       else seen.set(key, entry);
@@ -1362,11 +1374,16 @@ function acpTurnPickerFactory() {
   function writerTargetFor(state, tupleKey) {
     var saved = state.writerTargets && state.writerTargets.get(tupleKey);
     if (["read-only", "isolated-worktree", "current-branch"].includes(saved)) return saved;
+    // A choice that names its own edit target never falls back to another one.
+    if (choiceEntries(state).some(function (item) {
+      return choiceStateKey(item.kind, item.entry) === tupleKey &&
+        ["isolated-worktree", "current-branch"].includes(item.entry.targetMode);
+    })) return null;
     // Legacy drafts used an isolated worktree whenever writes were enabled.
     return state.writePreferences?.get(tupleKey) === true ? "isolated-worktree" : null;
   }
   function savedWritePreferences(value) {
-    return Array.isArray(value) ? value.slice(0, 64).filter(function (pair) {
+    return Array.isArray(value) ? value.slice(0, MAX_SAVED_ACCESS_ENTRIES).filter(function (pair) {
       if (!Array.isArray(pair) || pair.length !== 2 || typeof pair[0] !== "string" || pair[0].length > 1024 ||
           typeof pair[1] !== "boolean") return false;
       try {
@@ -1377,7 +1394,7 @@ function acpTurnPickerFactory() {
     }) : [];
   }
   function savedAccessEntries(value, allowedValue) {
-    return Array.isArray(value) ? value.slice(0, 64).filter(function (pair) {
+    return Array.isArray(value) ? value.slice(0, MAX_SAVED_ACCESS_ENTRIES).filter(function (pair) {
       if (!Array.isArray(pair) || pair.length !== 2 || typeof pair[0] !== "string" || pair[0].length > 1024 ||
           !allowedValue(pair[1])) return false;
       try {
@@ -1395,7 +1412,7 @@ function acpTurnPickerFactory() {
     });
   }
   function savedAssignedFolders(value) {
-    return Array.isArray(value) ? value.slice(0, 64).filter(function (pair) {
+    return Array.isArray(value) ? value.slice(0, MAX_SAVED_ACCESS_ENTRIES).filter(function (pair) {
       if (!Array.isArray(pair) || pair.length !== 2 || typeof pair[0] !== "string" || pair[0].length > 1024 ||
           !pair[1] || typeof pair[1] !== "object" || typeof pair[1].path !== "string" ||
           !pair[1].path.startsWith("/") || pair[1].path.length > 4096 || /[\0\r\n]/.test(pair[1].path) ||
@@ -1469,12 +1486,17 @@ function acpTurnPickerFactory() {
     if (typeof key !== "string" || !key || key.length > 256) return null;
     try {
       var storage = draftStorage(), raw = storage && storage.getItem(ACCESS_PREFERENCES_PREFIX + key);
-      if (typeof raw !== "string" || raw.length > 65536) return null;
+      if (typeof raw !== "string" || raw.length > MAX_SAVED_ACCESS_CHARS) return null;
       var saved = JSON.parse(raw);
       if (!saved || saved.version !== 1 || (saved.projectRoot !== null &&
           (typeof saved.projectRoot !== "string" || !saved.projectRoot.startsWith("/") ||
            saved.projectRoot.length > 4096 || /[\0\r\n]/.test(saved.projectRoot)))) return null;
+      // A list an earlier build filled to its cap may have lost later choices.
+      function cutShort(list) {
+        return saved.complete !== true && Array.isArray(list) && list.length === LEGACY_SAVED_ACCESS_ENTRIES;
+      }
       return { projectRoot: saved.projectRoot, projectScope: savedProjectScopeIn(saved),
+        writerTargetsCut: cutShort(saved.writerTargets), trustedHostChoicesCut: cutShort(saved.trustedHostChoices),
         withheldFolders: savedTupleKeys(saved.withheldFolders), withheldOutputs: savedTupleKeys(saved.withheldOutputs), writerTargets: savedWriterTargets(saved.writerTargets),
         trustedHostChoices: savedTrustedHostChoices(saved.trustedHostChoices),
         assignedFolders: savedAssignedFolders(saved.assignedFolders), outputFolders: savedOutputFolders(saved.outputFolders) };
@@ -1551,7 +1573,14 @@ function acpTurnPickerFactory() {
     var storage = draftStorage();
     if (typeof key !== "string" || !key || key.length > 256 || !storage) return;
     try {
-      var saved = { version: 1, projectRoot: state.projectRoot,
+      // Settings of the choices still in the draft outlast leftovers at the bound.
+      var liveKeys = new Set(choiceEntries(state).map(function (item) { return choiceStateKey(item.kind, item.entry); }));
+      function liveFirst(map) {
+        var pairs = Array.from(map || []);
+        return pairs.filter(function (pair) { return liveKeys.has(pair[0]); })
+          .concat(pairs.filter(function (pair) { return !liveKeys.has(pair[0]); }));
+      }
+      var saved = { version: 1, complete: true, projectRoot: state.projectRoot,
         projectScope: state.projectRoot ? undefined : state.savedProjectScope || undefined,
         withheldFolders: (state.withheldFolders = (state.withheldFolders || []).filter(function (tupleKey) {
           return workspaceChoiceRequired(state, tupleKey);
@@ -1563,17 +1592,34 @@ function acpTurnPickerFactory() {
         withheldOutputs: (state.withheldOutputs = (state.withheldOutputs || []).filter(function (tupleKey) {
           return outputChoiceRequired(state, tupleKey);
         })),
-        writerTargets: savedWriterTargets(Array.from(state.writerTargets || []).filter(function (pair) {
+        writerTargets: savedWriterTargets(liveFirst(state.writerTargets).filter(function (pair) {
           return pair[1] === "read-only" || state.writePreferences?.get(pair[0]) !== false;
         })),
-        trustedHostChoices: savedTrustedHostChoices(Array.from(state.trustedHostChoices || [])),
-        assignedFolders: savedAssignedFolders(Array.from(state.assignedFolders || [])),
-        outputFolders: savedOutputFolders(Array.from(state.outputFolders || [])) };
+        trustedHostChoices: savedTrustedHostChoices(liveFirst(state.trustedHostChoices)),
+        assignedFolders: savedAssignedFolders(liveFirst(state.assignedFolders)),
+        outputFolders: savedOutputFolders(liveFirst(state.outputFolders)) };
       var value = JSON.stringify(saved);
       if (state.accessPreferencesPersisted === value) return;
       storage.setItem(ACCESS_PREFERENCES_PREFIX + key, value);
       state.accessPreferencesPersisted = value;
     } catch (_) { /* The current draft still retains its in-memory choices. */ }
+  }
+  // An earlier build cut long access lists at its cap while each choice still
+  // recorded the exact access and workspace the owner picked. Put back only the
+  // entries such a cut can explain. This is a draft setting, never a grant: an
+  // edit still needs its saved consent or a matching saved role, and a trusted
+  // choice stays held until the host confirms a current route for it.
+  function restoreCutAccess(state, saved) {
+    if (!saved.writerTargetsCut && !saved.trustedHostChoicesCut) return;
+    choiceEntries(state).forEach(function (item) {
+      var entry = item.entry, key = choiceStateKey(item.kind, entry);
+      if (!optId(entry.modelId) || !optId(entry.effortId)) return;
+      if (saved.trustedHostChoicesCut && entry.accessMode === "trusted-full-host" && !state.trustedHostChoices.has(key))
+        state.trustedHostChoices.set(key, UNRESOLVED_TRUSTED_ROUTE);
+      if (saved.writerTargetsCut && ["isolated-worktree", "current-branch"].includes(entry.targetMode) &&
+          !state.writerTargets.has(key) && state.writePreferences.get(key) !== false)
+        state.writerTargets.set(key, entry.targetMode);
+    });
   }
   function restoreWritePreferences(state, rows) {
     state.nativeWrites = state.nativeWrites || new Map();
@@ -1870,7 +1916,8 @@ function acpTurnPickerFactory() {
   function roleMemberForChoice(state, kind, choice) {
     var key = choiceStateKey(kind, choice), folder = assignedFolderFor(state, key), scope = projectScopeLine(state, key);
     return { kind: kind, modelId: choice.modelId, effortId: choice.effortId,
-      accessMode: state.trustedHostChoices?.has(key) ? "trusted-full-host" : "sandboxed",
+      accessMode: state.trustedHostChoices?.has(key) || choice.accessMode === "trusted-full-host"
+        ? "trusted-full-host" : "sandboxed",
       // An explicit folder grants its own access. The host's checkout target
       // defaults to read-only when that separate workspace is supplied.
       targetMode: folder ? "read-only" : trustedHostTarget(state, key),
@@ -2621,7 +2668,18 @@ function acpTurnPickerFactory() {
         var headline = entry[1] + " · " + (agent?.label || member.kind) + " · " +
           (model?.label || member.modelId) + " / " + (effort?.label || member.effortId);
         var saved = member.accessMode === undefined ? " has no saved access mode" : " was saved as " + accessLabel(member);
-        return [headline + saved + ". Available: " + choices.map(accessLabel).join(" or ") +
+        // A choice still waiting for its access or workspace is not an option yet.
+        var config = state.configs.get(member.kind);
+        var settled = new Set([config].concat(config.alternatives || []).filter(function (choice) {
+          var mode = choiceAccessMode(state, member.kind, choice);
+          return mode !== null && choiceTargetMode(state, member.kind, choice, mode) !== null;
+        }).map(function (choice) { return roleMemberKey(roleMemberForChoice(state, member.kind, choice)); }));
+        var available = Array.from(new Set(choices.filter(function (choice) {
+          return settled.has(roleMemberKey(choice));
+        }).map(accessLabel)));
+        if (!available.length) return [headline + saved +
+          ". No matching choice has its access and workspace set. Set them on the agent's card to include this assignment on Send."];
+        return [headline + saved + ". Available: " + available.join(" or ") +
           ". Select an exact choice in Council roles to include this assignment on Send."];
       });
     });
@@ -3234,7 +3292,7 @@ function acpTurnPickerFactory() {
   // restore an exact saved checkout preference, never infer it from a role
   // alone. Route readiness and grant preparation still happen on Send.
   // A trusted choice needs its saved host route. A sandboxed choice needs its
-  // own explicit Sandboxed access and current-checkout target in the saved
+  // own explicit Sandboxed access and the same edit target in the saved
   // choice, so an older record without them is never read as an edit.
   function restoreSavedRoleTargets(state) {
     var members = state.councilPreferences?.selectedMembers;
@@ -3249,19 +3307,20 @@ function acpTurnPickerFactory() {
       choices.forEach(function (choice) {
         var key = choiceStateKey(kind, choice);
         var trusted = !!state.trustedHostChoices?.has(key);
+        var target = state.writerTargets.get(key);
         if (state.writePreferences.has(key) ||
-            state.writerTargets.get(key) !== "current-branch" || folderChoiceRequired(state, key) ||
+            !["isolated-worktree", "current-branch"].includes(target) || folderChoiceRequired(state, key) ||
             assignedFolderFor(state, key) || projectFolderEntry(state, key) || state.outputFolders?.has(key)) return;
         // A choice that names no mode, or one that disagrees with its own host
         // route, is not evidence of a sandboxed edit.
         if (!trusted && (choiceAccessMode(state, kind, choice) !== "sandboxed" ||
-            choice.targetMode !== "current-branch")) return;
+            choice.targetMode !== target)) return;
         var member = roleMemberForChoice(state, kind, choice);
-        member.targetMode = "current-branch";
+        member.targetMode = target;
         if (!savedRoles.has(roleMemberKey(member))) return;
         var matches = accessRows(state, kind, config, choice).filter(function (row) {
           return (trusted ? row.trusted : !row.trusted && row.mode === "sandboxed") &&
-            state.writerTargets.get(row.key) === "current-branch";
+            state.writerTargets.get(row.key) === target;
         });
         if (matches.length !== 1) return;
         state.writePreferences.set(key, true);
@@ -3958,6 +4017,8 @@ function acpTurnPickerFactory() {
           }
         }
         state.projectCouncilSignature = cached.projectCouncilSignature;
+        if (accessPreferences && accessPreferences.projectRoot === cached.projectRoot &&
+            accessPreferences.projectScope === cached.projectScope) restoreCutAccess(state, accessPreferences);
         if (accessPreferences) dropWithheldFolderConsent(state, accessPreferences.withheldFolders, accessPreferences.withheldOutputs);
         // Access maps were accepted above only for this draft's project scope.
         // A path-free scope must still bind to the live project before Send.
@@ -8516,6 +8577,14 @@ function acpTurnPickerFactory() {
       selectedByTuple.set(tupleKey, { agentKind: tuple.agentKind, modelId: tuple.modelId, effortId: tuple.effortId,
         accessMode: "trusted-full-host", routeId: route.routeId });
     }
+    // A trusted choice whose route is missing holds Send; a sibling's route for
+    // the same model and effort must not stand in for it.
+    choiceEntries(state).forEach(function (item) {
+      if (item.entry.accessMode !== "trusted-full-host") return;
+      var key = choiceStateKey(item.kind, item.entry);
+      var tuple = !state.trustedHostChoices.has(key) && tuples.find(function (entry) { return entry.key === key; });
+      if (tuple) invalid.push(tuple);
+    });
     return { selected: Array.from(selectedByTuple.values()), invalid: invalid, routeConflict: routeConflict };
   }
   function routeCopyText(route) {
@@ -12002,7 +12071,9 @@ function acpTurnPickerFactory() {
     var projectView = source === "Project council";
     var concerns = [];
     function addConcern(message, severity) {
-      message = String(message).replace(/\s+/g, " ").slice(0, 240);
+      message = String(message).replace(/\s+/g, " ");
+      // Long notices end at a word, so a cut never reads as another setting.
+      if (message.length > 600) message = message.slice(0, 599).replace(/\s+\S*$/, "") + "…";
       if (!concerns.some(function (issue) { return issue.message === message; }))
         concerns.push({ message: message, severity: severity });
     }
@@ -17047,7 +17118,7 @@ function acpTurnPickerFactory() {
     return wrapped;
   }
   // A chat that moves to another checkout drops everything bound to the old one.
-  function resetForProjectChange(key, taskId, state, projectRoot, removedHomeProject, confirmedProjectless) {
+  function resetForProjectChange(key, taskId, state, projectRoot, removedHomeProject, confirmedProjectless, foreignSavedProject) {
     state.autopilotLastSend = null;
     dropAutopilotDraft(state.autopilot);
     if (!taskId && state.workbenchDraftId) {
@@ -17082,8 +17153,9 @@ function acpTurnPickerFactory() {
     // Access targets belong to the checkout that supplied them. On an actual
     // project switch clear the per-entry mirror too; a later council load can
     // declare its own access. The first attach keeps a restored draft's picks
-    // until its matching access preferences are applied.
-    if (state.projectRoot !== null) state.configs.forEach(function (config, kind) {
+    // until its matching access preferences are applied, unless the draft was
+    // saved for another project.
+    if (state.projectRoot !== null || foreignSavedProject) state.configs.forEach(function (config, kind) {
       var entries = [config].concat(config.alternatives || []);
       var pairs = entries.map(function (entry) {
         return entry.modelId && entry.effortId ? JSON.stringify([entry.modelId, entry.effortId]) : null;
@@ -17091,6 +17163,9 @@ function acpTurnPickerFactory() {
       var repeats = [];
       entries.forEach(function (entry, at) {
         var pair = pairs[at], shared = pair !== null && pairs.indexOf(pair) !== pairs.lastIndexOf(pair);
+        // A choice that lost its folder at restart already gave up its edit and
+        // trusted access; it stays held for that folder.
+        if (state.projectRoot === null && folderChoiceRequired(state, choiceStateKey(kind, entry))) return;
         // Every access pick belongs to the project being left.
         entry.accessMode = null;
         entry.targetMode = null;
@@ -17153,7 +17228,7 @@ function acpTurnPickerFactory() {
       }
       var projectChanged = foreignSavedProject ||
         state.projectRoot !== projectRoot && (projectRoot !== null || taskId === null || confirmedProjectless);
-      if (projectChanged) resetForProjectChange(key, taskId, state, projectRoot, removedHomeProject, confirmedProjectless);
+      if (projectChanged) resetForProjectChange(key, taskId, state, projectRoot, removedHomeProject, confirmedProjectless, foreignSavedProject);
       if ((projectRoot !== null || taskId === null || confirmedProjectless) && bridge() && typeof bridge().setAgentProjectRoot === 'function')
         bridge().setAgentProjectRoot(projectRoot);
       // Only a saved local project chat can be rebound; remote and projectless cannot.

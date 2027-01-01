@@ -1523,7 +1523,9 @@ test("council keeps contextual help and role borders with vivid theme-aware mode
     assert.match(css, /\[data-acp-model-color='0'\]\{color:light-dark\(#b4233c,#ff6b7a\)\}/);
     assert.match(css, /\[data-acp-member-effort\]\{[^}]*color:inherit/);
     assert.match(css, /\[data-acp-tooltip\]>\[role=tooltip\]\{[^}]*background:var\(--acp-tooltip\);color:CanvasText/);
-    assert.match(css, /button:not\(:disabled\):hover\{filter:none;/);
+    // Hover feedback skips both native and aria-only disabled buttons.
+    assert.match(css, /button:not\(:disabled\):not\(\[aria-disabled=true\]\):hover\{filter:none;/);
+    assert.doesNotMatch(css, /\[data-codex-acp-turn-picker\] button:not\(:disabled\):hover\{/);
     assert.doesNotMatch(css, /filter:brightness/);
     assert.match(css, /\[data-acp-preset-action=project-council\]\{[^}]*background:light-dark\(#fcf3d7,#262010\);color:light-dark\(#6b470c,#f0d890\)/);
     assert.match(css, /\[data-acp-current-access\]\{[^}]*display:flex/);
@@ -14280,7 +14282,7 @@ test("an open picker follows Council files while keeping manual draft changes", 
   globalThis.document = document;
   globalThis.localStorage = { getItem: key => storage.get(key) ?? null, setItem: (key, value) => storage.set(key, value) };
   globalThis.setTimeout = (callback, delay, ...args) => {
-    if (delay !== 1500) return saved[3](callback, delay, ...args);
+    if (delay !== 10000) return saved[3](callback, delay, ...args);
     const token = {};
     timers.set(token, callback);
     return token;
