@@ -1,4 +1,4 @@
-import { validAllowedReasoningEfforts } from "./host-agent-config.mjs";
+import { parseAgentConfig, validAllowedReasoningEfforts } from "./host-agent-config.mjs";
 "use strict";
 
 // Read project council preferences for the owner-facing ACP picker. This is a
@@ -6,7 +6,7 @@ import { validAllowedReasoningEfforts } from "./host-agent-config.mjs";
 // invokes a provider. The renderer still checks every tuple against the live
 // host catalog before changing the draft.
 
-import { constants as fsConstants, accessSync, lstatSync, realpathSync, openSync, closeSync, fstatSync, readSync } from "node:fs";
+import { constants as fsConstants, accessSync, lstatSync, realpathSync, openSync, closeSync, fstatSync, readSync, readdirSync } from "node:fs";
 import { mkdir, open, lstat, realpath, rename, unlink } from "node:fs/promises";
 import { execFile, execFileSync } from "node:child_process";
 import { promisify } from "node:util";
@@ -25,6 +25,9 @@ const MAX_CONFIG_BYTES = 64 * 1024;
 const MAX_GIT_INPUT_BYTES = 1024 * 1024;
 // Variables that point Git at a repository other than the one found on disk.
 const GIT_REDIRECTS = Object.freeze(["GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR", "GIT_OBJECT_DIRECTORY"]);
+// Generated, git-ignored model lists. Git leaves them behind when it checks out
+// a commit without the council; they carry no policy. Nothing else may remain.
+const GENERATED_CATALOGS = Object.freeze(["model-catalog.json", "model-catalog.jsonc"]);
 const ROLE_NAMES = Object.freeze([
   "investigator", "planner", "critic", "architect", "workhorse", "code-reviewer",
 ]);
@@ -548,14 +551,147 @@ export function createCouncilPolicyGuard(projectRoot, expectedRevision) {
         classifyDeclaredCouncil({ ok: true, roles }).held ||
         councilPreferencesPolicy(roles).revision !== expectedRevision)
       throw new Error("Council policy changed or is held");
-    return { root: identity(root), directory: identity(dir), git };
+    return { root: identity(root), directory: identity(dir), git, roles };
   };
-  const captured = readPolicy();
-  return Object.freeze({ assertCurrent() {
-    const current = readPolicy();
-    if (current.root !== captured.root || current.directory !== captured.directory || current.git !== captured.git)
+  // Git proofs below ignore ambient Git variables, replacement objects and
+  // file-system monitors, so only this checkout's own data can answer.
+  const runGit = (...args) => {
+    if (GIT_REDIRECTS.some(name => process.env[name] !== undefined)) throw new Error("Council Git environment is redirected");
+    const env = Object.fromEntries(Object.entries(process.env).filter(([name]) => !name.startsWith("GIT_")));
+    return execFileSync("git", ["-C", projectRoot, "-c", "core.fsmonitor=false", ...args], {
+      encoding: "utf8", timeout: 5000, maxBuffer: MAX_GIT_INPUT_BYTES, stdio: ["ignore", "pipe", "ignore"],
+      env: { ...env, GIT_NO_REPLACE_OBJECTS: "1", GIT_OPTIONAL_LOCKS: "0", LC_ALL: "C" } });
+  };
+  // The branch and commit whose tracked, unmodified council directory is the
+  // policy on disk. Null when the policy is untracked, edited, hidden from Git
+  // by an index flag, overridden locally, or not on a branch.
+  const readBaseline = () => {
+    try {
+      const [commit, ref] = runGit("rev-parse", "HEAD^{commit}", "--symbolic-full-name", "HEAD").trim().split("\n");
+      if (!/^[0-9a-f]{40,64}$/.test(commit) || !ref?.startsWith("refs/heads/")) return null;
+      const tree = /^040000 tree ([0-9a-f]{40,64})\t/.exec(runGit("ls-tree", "-z", commit, "--", COUNCIL_DIRECTORY))?.[1];
+      if (!tree) return null;
+      const generated = GENERATED_CATALOGS.map(name => `!! ${COUNCIL_DIRECTORY}/${name}`);
+      if (runGit("status", "--porcelain=v1", "-z", "--untracked-files=all", "--ignored=matching", "--", COUNCIL_DIRECTORY)
+        .split("\0").some(entry => entry !== "" && !generated.includes(entry))) return null;
+      const files = runGit("ls-files", "-v", "-z", "--", COUNCIL_DIRECTORY).split("\0").filter(Boolean);
+      if (files.length === 0 || files.some(entry => !entry.startsWith("H "))) return null;
+      // Without its agents.json a checkout would offer agents this project disabled or paused.
+      const settings = files.map(entry => entry.slice(2)).filter(file =>
+        [`${COUNCIL_DIRECTORY}/agents.json`, `${COUNCIL_DIRECTORY}/config/agents.json`].includes(file));
+      if (settings.length > 1) return null;
+      const agentStates = settings.length === 0 ? null : parseAgentConfig(runGit("cat-file", "blob", `${commit}:${settings[0]}`));
+      if (runGit("rev-parse", "HEAD^{commit}", "--symbolic-full-name", "HEAD").trim() !== `${commit}\n${ref}`) return null;
+      return { commit, ref, tree, agentStates };
+    } catch { return null; }
+  };
+  const sameCheckout = (current, other) => current.root === other.root && current.git === other.git;
+  let captured = readPolicy();
+  const baseline = readBaseline();
+  {
+    const settled = readPolicy();
+    if (!sameCheckout(settled, captured) || settled.directory !== captured.directory)
       throw new Error("Council checkout or policy directory was replaced");
-  } });
+  }
+  const assertPolicy = () => {
+    const current = readPolicy();
+    if (sameCheckout(current, captured) && current.directory === captured.directory) return;
+    // Checking the original branch out again recreates the directory. Accept the
+    // new one only while it is exactly the committed policy this grant started from.
+    const returned = baseline && sameCheckout(current, captured) ? readBaseline() : null;
+    if (!returned || returned.commit !== baseline.commit || returned.ref !== baseline.ref || returned.tree !== baseline.tree)
+      throw new Error("Council checkout or policy directory was replaced");
+    const settled = readPolicy();
+    if (!sameCheckout(settled, current) || settled.directory !== current.directory)
+      throw new Error("Council checkout or policy directory was replaced");
+    captured = settled;
+  };
+  // No council entry may remain except a generated catalog, so a local override,
+  // a partial deletion or an unrelated file is never read as a missing policy.
+  const assertNoPolicyOnDisk = () => {
+    const directoryStat = optionalStat(directory);
+    if (directoryStat === null) return;
+    if (!directoryStat.isDirectory() || readdirSync(directory).some(name => !GENERATED_CATALOGS.includes(name) ||
+        !lstatSync(path.join(directory, name)).isFile())) throw new Error("Council policy is changed on disk");
+  };
+  // Everything the three Git answers below depend on. Null means Git must answer again.
+  const policyFreeInputs = () => {
+    const resolution = resolved && gitResolutionInputs(resolved.output);
+    if (!resolution) return null;
+    try {
+      const gitDir = realpathSync(resolved.output[1]), commonDir = realpathSync(path.resolve(projectRoot, resolved.output[2]));
+      if (optionalStat(path.join(commonDir, "reftable"))) return null;
+      const contents = (file, tail = false) => {
+        const before = optionalStat(file);
+        if (!before) return null;
+        if (!before.isFile() || !tail && before.size > BigInt(MAX_GIT_INPUT_BYTES)) throw new Error("Unsupported Git input");
+        const fd = openSync(file, fsConstants.O_RDONLY | fsConstants.O_NOFOLLOW | fsConstants.O_NONBLOCK);
+        try {
+          const length = tail ? Math.min(32, Number(before.size)) : Number(before.size), data = Buffer.alloc(length);
+          if (readSync(fd, data, 0, length, Number(before.size) - length) !== length ||
+              signature(fstatSync(fd, { bigint: true })) !== signature(before)) throw new Error("Git input changed while reading");
+          return { stat: signature(before), data };
+        } finally { closeSync(fd); }
+      };
+      const head = contents(path.join(gitDir, "HEAD")).data.toString("utf8").trim();
+      const refs = [baseline.ref, ...(head.startsWith("ref: ") ? [head.slice(5)] : [])].map(ref => {
+        if (!/^refs\/heads\/[^\0]+$/.test(ref) || ref.split("/").includes("..")) throw new Error("Unsupported Git reference");
+        const value = contents(path.join(commonDir, ref))?.data.toString("utf8") ?? null;
+        if (value?.startsWith("ref:")) throw new Error("Unsupported Git reference");
+        return value;
+      });
+      const packed = contents(path.join(commonDir, "packed-refs")), index = contents(path.join(gitDir, "index"), true);
+      // An index written without its checksum cannot be told apart by its tail.
+      if (index && index.data.every(byte => byte === 0)) return null;
+      return JSON.stringify([resolution, head, refs, packed && [packed.stat, createHash("sha256").update(packed.data).digest("hex")],
+        index && [index.stat, index.data.toString("hex")]]);
+    } catch { return null; }
+  };
+  let policyFreeProof = null;
+  // A clean switch to another commit that has no council at all. The original
+  // branch must still hold the exact policy this grant was checked against.
+  const assertPolicyFreeCheckout = () => {
+    if (!baseline) throw new Error("Council policy has no committed baseline");
+    const root = lstatSync(projectRoot, { bigint: true });
+    if (!root.isDirectory() || identity(root) !== captured.root || realpathSync(projectRoot) !== projectRoot ||
+        gitIdentity() !== captured.git) throw new Error("Council checkout was replaced");
+    assertNoPolicyOnDisk();
+    const before = policyFreeInputs();
+    if (before === null || before !== policyFreeProof) {
+      policyFreeProof = null;
+      const [head, original] = runGit("rev-parse", "HEAD^{commit}", `${baseline.ref}^{commit}`).trim().split("\n");
+      if (original !== baseline.commit || head === baseline.commit ||
+          runGit("ls-tree", "-z", head, "--", COUNCIL_DIRECTORY) !== "" ||
+          runGit("ls-files", "--stage", "-z", "--", COUNCIL_DIRECTORY) !== "" ||
+          runGit("rev-parse", "HEAD^{commit}").trim() !== head) throw new Error("Council policy changed or is missing");
+      if (before !== null && policyFreeInputs() === before) policyFreeProof = before;
+    }
+    assertNoPolicyOnDisk();
+  };
+  const onPolicyFreeCheckout = () => {
+    try { assertPolicy(); return false; } catch { /* prove the switch instead */ }
+    try { assertPolicyFreeCheckout(); return true; } catch { return false; }
+  };
+  return Object.freeze({
+    // Council roles always need the policy on disk. Only a caller whose work
+    // carries no role may accept a proven policy-free checkout.
+    assertCurrent({ unassigned = false } = {}) {
+      try { assertPolicy(); } catch (error) {
+        if (!unassigned) throw error;
+        try { assertPolicyFreeCheckout(); } catch { throw error; }
+      }
+    },
+    // The policy and agent settings this grant was checked against, for a
+    // checkout that cannot supply them. Null everywhere else.
+    policyFreeCheckout: () => onPolicyFreeCheckout()
+      ? { council: councilDescription(projectRoot, captured.roles), agentStates: baseline.agentStates } : null,
+  });
+}
+
+function councilDescription(projectRoot, roles) {
+  return Object.freeze({ projectRoot, defaults: Object.freeze(collectDefaults(roles)),
+    roles, turnPolicy: councilPreferencesPolicy(roles), workflowVersion:3, declaration:classifyDeclaredCouncil({ok:true,roles}),
+    autoWorkhorseWrites: ROLE_NAMES.some(name => roles[name]?.["auto-writes"] === true), roleCount: ROLE_NAMES.length });
 }
 
 // Explicit task/turn membership may include other exact granted choices.
@@ -872,6 +1008,5 @@ export async function loadProjectCouncilDefaults({ projectRoot } = {}) {
     if (!local.ok) throw new Error(`local.jsonc: ${local.errors.slice(0, 4).join("; ")}`);
     roles = { ...roles, ...local.roles };
   }
-  return Object.freeze({ projectRoot: root, defaults: Object.freeze(collectDefaults(roles)),
-    roles, turnPolicy: councilPreferencesPolicy(roles), workflowVersion:3, declaration:classifyDeclaredCouncil({ok:true,roles}), autoWorkhorseWrites: ROLE_NAMES.some(name => roles[name]?.["auto-writes"] === true), roleCount: ROLE_NAMES.length });
+  return councilDescription(root, roles);
 }

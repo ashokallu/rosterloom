@@ -354,6 +354,15 @@ If a send returns `plan-not-observed` with `delivery: not-dispatched`, post the
 plan as its own chat message; a file or approval question does not post it.
 Check the grant and obtain the required decision before retrying. Do not replay
 an already dispatched or uncertain request.
+A task may switch the granted project to a commit without `.codex-council`, for
+example to compare revisions. Unassigned work keeps the turn's grant and
+approval there, provided the council was committed and unmodified when the turn
+was granted, the original branch has not moved, and no council file remains
+except the generated model catalog. Council-role work, transfers and new grants
+need the original checkout.
+For `council-policy-changed`, do not ask for another approval. Switch back if
+this task caused it, read the grant again and retry under the same approval. If
+the policy change is intended, the owner sends the selection again.
 If an approval needs a digest, use an available SHA-256 implementation on the
 exact posted plan; do not implement or test a new hash algorithm for the task.
 Read a ready child's complete reply and reuse it while its identity is unchanged;

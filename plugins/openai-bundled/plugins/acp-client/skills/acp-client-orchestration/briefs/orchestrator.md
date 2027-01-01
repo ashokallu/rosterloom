@@ -382,7 +382,8 @@ new revision and dispatch those follow-ups in parallel. An independent review
 round, a new revision, or uncertain cache age does not require a fresh session.
 If the existing route is blocked or unsuitable, record the exact reason and
 keep the session open. Replace a retained session only with explicit owner
-authorization and the current grant. Use the packaged ACP orchestration skill
+authorization and the current grant. Follow the packaged
+workhorse reuse contract in the ACP orchestration skill
 for retained checkout readiness, follow-ups, and workspace refresh.
 On a follow-up, provide a short `purpose_label` describing the current
 assignment so the activity view reflects the work in progress.

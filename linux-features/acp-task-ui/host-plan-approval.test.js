@@ -616,6 +616,188 @@ test("owner-selected automatic approval dispatches directly and preserves later 
   assert.equal(prompts, 1);
 });
 
+// A task that compares revisions checks each one out in the granted project, including
+// commits from before the project had a Council. Unassigned work keeps the turn's verified
+// grant and approval there; roles, overrides, edited policy and every owner hold do not.
+for (const mode of ["automatic", "manual"]) for (const kind of ["deepseek", "muse"])
+  test(`${mode} ${kind} approval dispatches on a clean checkout without the council and after returning`, async t => {
+  const { execFileSync } = require("node:child_process");
+  const { createAcpChildTaskHost } = await import("./host-child-task-service.mjs");
+  const { createChildTaskStore } = await import("./child-task-store-v2.mjs");
+  const { createPlanApprovalStore } = await import("./host-plan-approval-store.mjs");
+  const { loadProjectCouncilDefaults } = await import("./host-council-defaults.mjs");
+  const { readProjectAgentConfig } = await import("./host-agent-config.mjs");
+  const automatic = mode === "automatic";
+  const f = fixture(t), base = fs.mkdtempSync(path.join(os.tmpdir(), "acp-policy-checkout-"));
+  const root = path.join(base, "project"), rootDir = path.join(base, "children");
+  let host;
+  t.after(async () => {
+    try { if (host) await host.shutdown(); }
+    finally { fs.rmSync(base, { recursive: true, force: true }); }
+  });
+  const git = (...args) => execFileSync("git", ["-C", root, "-c", "user.name=fixture", "-c", "user.email=fixture@example.invalid",
+    "-c", "commit.gpgsign=false", "-c", "core.hooksPath=/dev/null", ...args], { stdio: "pipe" });
+  const roles = ["investigator", "planner", "architect", "workhorse", "critic", "code-reviewer"];
+  const seat = { agent: kind, model: "role-model", "reasoning-effort": "high" };
+  const council = path.join(root, ".codex-council"), policyFile = path.join(council, "config/config.jsonc");
+  const agentsFile = path.join(council, "config/agents.json"), catalog = path.join(council, "model-catalog.jsonc");
+  const writePolicy = seats => fs.writeFileSync(policyFile, JSON.stringify({ version: 2,
+    roles: Object.fromEntries(roles.map(role => [role, { quorum: 0, width: 1, seats: role === "investigator" ? seats : [] }])) }));
+  const writeAgents = state => fs.writeFileSync(agentsFile, JSON.stringify({ schemaVersion: 1, agents: { [kind]: state } }));
+  const commitAll = message => { git("add", "."); git("commit", "-q", "-m", message); };
+  for (const folder of ["config", "roles"]) fs.mkdirSync(path.join(council, folder), { recursive: true });
+  fs.writeFileSync(path.join(council, ".gitignore"), "/config/local.jsonc\n/model-catalog.jsonc\n");
+  fs.writeFileSync(path.join(council, "roles/investigator.md"), "# Investigator\n\nInvestigate read-only.\n");
+  writePolicy([seat]); writeAgents("enabled");
+  git("init", "-q", "-b", "main"); commitAll("policy");
+  git("checkout", "-q", "-b", "other-policy"); writePolicy([seat, { ...seat, model: "another-model" }]); commitAll("other policy");
+  git("checkout", "-q", "--orphan", "snapshot"); git("rm", "-rfq", ".");
+  fs.writeFileSync(path.join(root, "snapshot.txt"), "snapshot\n");
+  commitAll("snapshot"); git("checkout", "-q", "main");
+  // A real council keeps this generated, ignored file, and Git leaves it behind.
+  if (automatic) fs.writeFileSync(catalog, "{}\n");
+  const turnPolicy = (await loadProjectCouncilDefaults({ projectRoot: root })).turnPolicy;
+  const modelOptions = [{ id: "test-model", label: "Test", effortOptions: [{ id: "high", label: "High" }] }];
+  // One selected member holds a council role; the other was selected without one.
+  modelOptions.push({ ...modelOptions[0], id: "role-model" });
+  const config = { kind, modelId: "test-model", effortId: "high", runtimeRevision: "c".repeat(64),
+    catalogRevision: createHash("sha256").update(JSON.stringify(modelOptions)).digest("hex") };
+  let sessions = 0, prompts = 0, duringTarget = null;
+  host = createAcpChildTaskHost({ rootDir, storeFactory: createChildTaskStore, readProjectAgentConfig,
+    planApprovalStore: createPlanApprovalStore({ rootDir }), checkPlanApproval: f.check, explainPlanApproval });
+  const role = { admittedBy: "fixture", roleId: "read-only", evidence: "fixture" };
+  host.registerAgentAdapter({ kind, label: "Test", admission: role, readOnlyRole: role,
+    discoverModelOptions: async () => ({ refreshed: false }),
+    readinessCheck: async () => ({ eligible: true, status: "ready", expectedVersion: "1", installedVersion: "1",
+      expectedCliVersion: "1", installedCliVersion: "1", runtimeIdentityVerified: true, confinementVerified: true,
+      runtimeRevision: config.runtimeRevision, modelOptions,
+      modelDiscovery: { source: "acp-session-config", observedAt: new Date().toISOString() } }),
+    resolveTarget: async () => { const change = duringTarget; duringTarget = null; change?.(); return { target: "/workspace" }; },
+    createSession: async request => ({ sessionId: "fixture-session-" + ++sessions, connectionId: "fixture-connection", jobId: "job-1", provider: kind, model: request.agentConfig?.modelId ?? "test-model" }),
+    sendMessage: async () => { prompts++; return { turnComplete: true, sessionClosed: false, nextJobId: "job-2", messages: [] }; },
+    cancel: async () => ({ cancelled: true, reconciled: true, descendants: [] }),
+    shutdown: async () => ({ confirmedEmpty: true }) });
+  const conversationId = f.source.sourceThreadId;
+  const selection = { conversationId, projectRoot: root, agentKinds: [kind], agentConfigs: [config, { ...config, modelId: "role-model" }],
+    councilPreferences: { version: 1, revision: turnPolicy.revision, rankWorkhorses: false, autoApprovePlans: automatic,
+      parallelAgents: Object.fromEntries(roles.map(role => [role, role === "investigator" ? 1 : 0])) } };
+  if (automatic) assert.equal(host.setPlanAutoApproval({ conversationId, enabled: true, operationId: "a".repeat(32),
+    expectedRevision: host.readPlanAutoApproval({ conversationId }).json.revision }).ok, true);
+  const prepared = await host.prepareGrant(selection); assert.equal(prepared.ok, true, prepared.error);
+  assert.equal((await host.grantCommit({ ...selection, threadId: conversationId, turnId: f.source.sourceTurnId,
+    intentId: prepared.json.intentId })).ok, true);
+  const send = (callId, extra = {}) => host.codexSend({ ...f.source, sourceCallId: callId, conversationId, agentKind: kind,
+    modelId: "test-model", effortId: "high", targetMode: "read-only", label: "Fixture " + callId, message: "Inspect " + callId, ...extra });
+  const sendRole = callId => send(callId, { modelId: "role-model", councilRole: "investigator", phaseId: "investigate", sourceRevision: "fixture",
+    label: "[investigator] " + callId });
+  const grantRead = async () => (await host.codexGrant({ ...f.source, conversationId })).json;
+  const granted = ({ agents }) => JSON.stringify(agents);
+  const accepted = async (callId, sending = send(callId)) => {
+    const before = prompts, result = await sending;
+    assert.equal(result.ok, true, callId + ": " + result.error); assert.equal(prompts, before + 1);
+    return result.json.childId;
+  };
+  const held = async (callId, status, sending = send(callId)) => {
+    const before = prompts, result = await sending;
+    assert.equal(result.ok, false, callId); assert.equal(prompts, before, callId + " never reaches the provider");
+    if (status) { assert.equal(result.code, "council_plan_approval_required"); assert.equal(result.planStatus, status);
+      assert.equal(result.delivery, "not-dispatched"); }
+    return result;
+  };
+  const original = await grantRead();
+
+  if (!automatic) {
+    git("checkout", "-q", "snapshot");
+    await held("no-plan", "plan-not-observed");
+    f.publish(); f.ask(); f.answer();
+    await held("unverified", "decision-not-verified");
+    f.journal();
+  } else {
+    await accepted("on-main"); git("checkout", "-q", "snapshot");
+  }
+  assert.equal(fs.existsSync(policyFile), false);
+  assert.equal(fs.existsSync(council), automatic, "only the generated catalog remains");
+  const childId = await accepted("on-snapshot"), opened = sessions;
+  await accepted("follow-up", send("follow-up", { childId }));
+  assert.equal(sessions, opened, "the follow-up continues the same session");
+  const snapshot = await grantRead();
+  assert.equal(snapshot.orchestrationPolicy.autoApprovePlans, automatic);
+  assert.equal(granted(snapshot), granted(original), "the checkout changes no granted tuple or access");
+  assert.deepEqual(snapshot.councilWorkflow.turnPreferences, original.councilWorkflow.turnPreferences);
+  assert.match(snapshot.councilWorkflow.dispatch.nextAction, /council-role assignments and transfers are held/);
+  await held("ungranted", null, send("ungranted", { modelId: "another-model" }));
+  await held("writable", null, send("writable", { targetMode: "current-branch" }));
+  const roleHeld = await held("role", "council-policy-changed", sendRole("role"));
+  assert.match(roleHeld.nextAction, /Council-role work always needs the original checkout/);
+
+  // Left behind or added policy files are overrides, not a missing council.
+  fs.mkdirSync(path.join(council, "config"), { recursive: true });
+  await held("leftover-directory", "council-policy-changed");
+  fs.writeFileSync(path.join(council, "config/local.jsonc"), "{}");
+  const override = await held("local-override", "council-policy-changed");
+  assert.match(override.nextAction, /Another plan approval does not clear this hold/);
+  const overridden = (await grantRead()).orchestrationPolicy;
+  assert.equal(overridden.autoApprovePlans, false);
+  assert.match(overridden.planApproval, /Council policy no longer matches/);
+  assert.doesNotMatch(overridden.planApproval, /approval is off/);
+  fs.rmSync(path.join(council, "config"), { recursive: true });
+  if (!automatic) fs.rmdirSync(council);
+  await accepted("override-removed");
+
+  git("checkout", "-q", "main");
+  assert.equal(granted(await grantRead()), granted(original));
+  await accepted("returned"); await accepted("role-returned", sendRole("role-returned"));
+  git("checkout", "-q", "other-policy"); await held("other-policy", "council-policy-changed");
+  git("checkout", "-q", "main");
+  fs.renameSync(council, path.join(base, "away"));
+  await held("deleted-on-main", "council-policy-changed");
+  fs.renameSync(path.join(base, "away"), council);
+
+  // The checkout may move after admission. Roles still stop; unassigned work does not.
+  const target = prompts;
+  duringTarget = () => git("checkout", "-q", "snapshot");
+  await held("role-moved", null, sendRole("role-moved"));
+  assert.equal(duringTarget, null, "the checkout moved during target preparation"); assert.equal(prompts, target);
+  git("checkout", "-q", "main");
+  duringTarget = () => git("checkout", "-q", "snapshot");
+  await accepted("unassigned-moved");
+  git("checkout", "-q", "main");
+  duringTarget = () => { git("checkout", "-q", "snapshot"); git("update-ref", "refs/heads/main", "other-policy"); };
+  await held("branch-moved", null);
+  git("update-ref", "refs/heads/main", "other-policy~1");
+  await accepted("branch-restored");
+
+  // The owner's own holds outrank the checkout and outlive it.
+  f.ask({}, 8); await held("pending", "input-pending");
+  f.answer("Decline", 8); await held("declined", "explicit-refusal");
+  git("checkout", "-q", "main"); await held("declined-on-main", "explicit-refusal");
+  git("checkout", "-q", "snapshot");
+  assert.equal(host.revokeGrant({ conversationId, threadId: conversationId, turnId: f.source.sourceTurnId }).ok, true);
+  await held("revoked", null);
+});
+
+test("a checkout without the council keeps the project's committed agent settings", async t => {
+  const { execFileSync } = require("node:child_process");
+  const { createCouncilPolicyGuard, loadProjectCouncilDefaults } = await import("./host-council-defaults.mjs");
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "acp-policy-agents-"));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const git = (...args) => execFileSync("git", ["-C", root, "-c", "user.name=fixture", "-c", "user.email=fixture@example.invalid",
+    "-c", "commit.gpgsign=false", "-c", "core.hooksPath=/dev/null", ...args], { stdio: "pipe" });
+  fs.mkdirSync(path.join(root, ".codex-council/config"), { recursive: true });
+  fs.writeFileSync(path.join(root, ".codex-council/config/config.jsonc"), JSON.stringify({ version: 2,
+    roles: Object.fromEntries(["investigator", "planner", "architect", "workhorse", "critic", "code-reviewer"]
+      .map(role => [role, { quorum: 0, width: 1, seats: [] }])) }));
+  fs.writeFileSync(path.join(root, ".codex-council/config/agents.json"),
+    JSON.stringify({ schemaVersion: 1, agents: { muse: "enabled", deepseek: "paused" } }));
+  git("init", "-q", "-b", "main"); git("add", "."); git("commit", "-q", "-m", "policy");
+  const guard = createCouncilPolicyGuard(root, (await loadProjectCouncilDefaults({ projectRoot: root })).turnPolicy.revision);
+  assert.equal(guard.policyFreeCheckout(), null, "the original checkout supplies its own settings");
+  git("checkout", "-q", "--orphan", "snapshot"); git("rm", "-rfq", "."); git("commit", "-q", "--allow-empty", "-m", "snapshot");
+  const { agentStates } = guard.policyFreeCheckout();
+  assert.equal(agentStates.muse, "enabled"); assert.equal(agentStates.deepseek, "paused");
+  assert.equal(agentStates.pi, "disabled", "an agent the project never listed stays unavailable");
+});
+
 test("unassigned work requires plan approval and respects pending decisions and refusals", async t => {
   const { createAcpChildTaskHost } = await import("./host-child-task-service.mjs");
   const { createChildTaskStore } = await import("./child-task-store-v2.mjs");

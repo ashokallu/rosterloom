@@ -5,7 +5,7 @@ import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
-import { councilFilePath, initCouncilDirectory, loadCouncilDirectory } from "./council-config.mjs";
+import { councilFilePath, initCouncilDirectory, loadCouncilDirectory, ROLE_NAMES } from "./council-config.mjs";
 import { applyCouncilMigration, MIGRATION_MAP, planCouncilMigration } from "./council-migrate-layout.mjs";
 
 const cli = fileURLToPath(new URL("./council-migrate-layout.mjs", import.meta.url));
@@ -40,15 +40,16 @@ function fixture(t) {
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
   const council = initCouncilDirectory(root).directory;
   // Build a legacy flat fixture now that the production initializer is grouped.
-  for (const [flat, grouped] of MIGRATION_MAP) {
-    const file = path.join(council, grouped);
-    if (!fs.existsSync(file)) continue;
-    const legacy = path.join(council, flat);
-    fs.mkdirSync(path.dirname(legacy), { recursive: true });
-    fs.renameSync(file, legacy);
-  }
-  for (const folder of ["roles/references", "roles", "setup", "config"]) {
-    fs.rmdirSync(path.join(council, folder));
+  // Flatten whatever it wrote, not only what MIGRATION_MAP lists, so a file the
+  // map misses is reported by name as unmoved.
+  for (const folder of ["roles", "setup", "config"]) {
+    for (const name of Object.keys(snapshot(path.join(council, folder)))) {
+      const legacy = path.join(council, name);
+      assert.equal(fs.existsSync(legacy), false, `${name} is written twice`);
+      fs.mkdirSync(path.dirname(legacy), { recursive: true });
+      fs.renameSync(path.join(council, folder, name), legacy);
+    }
+    fs.rmSync(path.join(council, folder), { recursive: true });
   }
   fs.writeFileSync(path.join(council, ".gitignore"), "/local.jsonc\n/model-catalog.json\n/model-catalog.jsonc\n");
   return { root, council };
@@ -94,6 +95,90 @@ test("preview changes nothing; apply keeps exact bytes and unrelated files; reru
   assert.equal(again.status, 0);
   assert.ok(again.stdout.includes("Nothing to migrate."));
   assert.deepEqual(snapshot(council), after);
+});
+
+test("an owner's role policy moves with exact bytes and keeps its effect", (t) => {
+  const { root, council } = fixture(t);
+  const flat = path.join(council, "role-policy.jsonc");
+  const grouped = path.join(council, "config/role-policy.jsonc");
+  const roles = Object.fromEntries(ROLE_NAMES.map((role) =>
+    [role, { quorum: 1, width: role === "planner" ? 7 : 2, "parallel-agents": 1 }]));
+  const bytes = Buffer.from(`// Owner limits \u2014 keep\r\n${JSON.stringify({ version: 1, roles })}\r\n\r\n`);
+  fs.writeFileSync(flat, bytes);
+  const loaded = loadCouncilDirectory(root);
+  assert.equal(loaded.ok, true);
+  assert.equal(loaded.roles.planner.width, 7, "the policy is in effect before the move");
+  const before = snapshot(council);
+
+  const preview = run(root);
+  assert.equal(preview.status, 0);
+  assert.ok(preview.stdout.includes("move: .codex-council/role-policy.jsonc -> .codex-council/config/role-policy.jsonc"));
+  assert.deepEqual(snapshot(council), before);
+
+  assert.equal(run(root, "--apply").status, 0);
+  assert.equal(fs.existsSync(flat), false);
+  assert.ok(fs.readFileSync(grouped).equals(bytes));
+  const moved = loadCouncilDirectory(root);
+  assert.equal(moved.ok, true);
+  assert.deepEqual(moved.roles, loaded.roles);
+
+  const after = snapshot(council);
+  assert.ok(run(root, "--apply").stdout.includes("Nothing to migrate."));
+  assert.deepEqual(snapshot(council), after);
+
+  // A project an earlier migration left with only its policy at the top level.
+  fs.renameSync(grouped, flat);
+  assert.equal(run(root, "--apply").status, 0);
+  assert.deepEqual(snapshot(council), after);
+});
+
+test("two role policies block the migration unless identical, and a linked one is refused", (t) => {
+  const { root, council } = fixture(t);
+  const flat = path.join(council, "role-policy.jsonc");
+  const grouped = path.join(council, "config/role-policy.jsonc");
+  fs.mkdirSync(path.dirname(grouped));
+  fs.writeFileSync(grouped, '{"version": 1, "roles": {}}\n');
+  const before = snapshot(council);
+  for (const args of [[], ["--apply"]]) {
+    const blocked = run(root, ...args);
+    assert.equal(blocked.status, 1);
+    assert.ok(blocked.stderr.includes(".codex-council/role-policy.jsonc and .codex-council/config/role-policy.jsonc differ"));
+    assert.deepEqual(snapshot(council), before);
+  }
+
+  const outside = path.join(root, "outside.jsonc");
+  fs.writeFileSync(outside, "{}\n");
+  for (const file of [flat, grouped]) {
+    const saved = fs.readFileSync(file);
+    fs.unlinkSync(file);
+    fs.symlinkSync(outside, file);
+    const linked = snapshot(council);
+    assert.equal(run(root, "--apply").status, 1);
+    assert.deepEqual(snapshot(council), linked);
+    assert.equal(fs.readFileSync(outside, "utf8"), "{}\n");
+    fs.unlinkSync(file);
+    fs.writeFileSync(file, saved);
+  }
+
+  fs.copyFileSync(flat, grouped);
+  const kept = fs.readFileSync(flat);
+  assert.equal(run(root, "--apply").status, 0);
+  assert.equal(fs.existsSync(flat), false);
+  assert.ok(fs.readFileSync(grouped).equals(kept));
+});
+
+test("an earlier layout without a role policy migrates without gaining one", (t) => {
+  const { root, council } = fixture(t);
+  fs.unlinkSync(path.join(council, "role-policy.jsonc"));
+  const loaded = loadCouncilDirectory(root);
+  assert.equal(loaded.ok, true);
+  const applied = run(root, "--apply");
+  assert.equal(applied.status, 0);
+  assert.equal(applied.stdout.includes("role-policy.jsonc"), false);
+  assert.equal(Object.keys(snapshot(council)).some((name) => name.endsWith("role-policy.jsonc")), false);
+  const moved = loadCouncilDirectory(root);
+  assert.equal(moved.ok, true);
+  assert.deepEqual(moved.roles, loaded.roles);
 });
 
 test("one differing destination blocks every change; identical ones only remove the old copy", (t) => {

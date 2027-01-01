@@ -2225,7 +2225,12 @@ export function createAcpChildTaskHost(options = {}) {
     }
     try {
       const states = await readProjectAgentStates(projectRoot);
-      return kinds.some(kind => states?.[kind] !== "enabled")
+      // A checkout without the council also lacks its agents.json, which reads
+      // as every agent enabled. The project's committed settings still apply.
+      const committed = [...new Set(activeTurnByThread.values())].map(key => turnGrants.get(key))
+        .filter(grant => grant?.projectRoot === projectRoot && grant.councilPreferences)
+        .map(grant => grant.councilPolicyGuard.policyFreeCheckout()?.agentStates).filter(Boolean);
+      return kinds.some(kind => [states, ...committed].some(known => known?.[kind] !== "enabled"))
         ? "A selected ACP agent is disabled or paused in the project configuration" : null;
     } catch { return "The project ACP agent configuration could not be read"; }
   }
@@ -5330,7 +5335,8 @@ export function createAcpChildTaskHost(options = {}) {
   function currentGrantAuthorizesChild(threadId, child) {
     const activeKey = activeTurnByThread.get(threadId);
     const grant = activeKey == null ? null : turnGrants.get(activeKey);
-    if (!grant || grant.revoked === true || !currentCouncilPolicy(grant)) return false;
+    if (!grant || grant.revoked === true ||
+        !currentCouncilPolicy(grant, { unassigned: childCarriesNoRole(child) })) return false;
     if (pendingIntentByThread.has(threadId)) return false;
     if (!grant.agentKinds.has(child.agentKind)) return false;
     const selected = grantedChoice(grant.agentConfigs, child.agentKind, child.modelId, child.effortId,
@@ -6430,7 +6436,7 @@ export function createAcpChildTaskHost(options = {}) {
       activeTurnByThread.get(request.parentTaskId) === activeKey &&
       turnGrants.get(activeKey) === currentGrant && currentGrant?.revoked === false &&
       currentGrant.superseded !== true &&
-      currentGrant.followUpContinuity === authorization.continuity && currentCouncilPolicy(currentGrant) &&
+      currentGrant.followUpContinuity === authorization.continuity && requestPolicyCurrent(currentGrant, request) &&
       !pendingIntentByThread.has(request.parentTaskId) &&
       request.originCallKey !== null && !codexCallAborted(request.originCallKey) &&
       !cancellingChildren.has(item.childId) && !reconciliationRequired.has(item.childId) &&
@@ -8816,7 +8822,7 @@ export function createAcpChildTaskHost(options = {}) {
     const sameTurnAuthority = () => {
       if (draining ||
           activeTurnByThread.get(parentTaskId) !== activeKey || turnGrants.get(activeKey) !== grant ||
-          grant.revoked || grant.superseded || !currentCouncilPolicy(grant) || pendingIntentByThread.has(parentTaskId) ||
+          grant.revoked || grant.superseded || !requestPolicyCurrent(grant, request) || pendingIntentByThread.has(parentTaskId) ||
           !readAcpControlState(parentTaskId).enabled || cancellingChildren.has(childId) ||
           routePauseStatus(request.agentKind, agentConfig.modelId, agentConfig.effortId).state !== "unpaused")
         return false;
@@ -12037,7 +12043,7 @@ export function createAcpChildTaskHost(options = {}) {
     const activeKey = activeTurnByThread.get(request.parentTaskId);
     const grant = activeKey == null ? null : turnGrants.get(activeKey);
     const grantProjectRoot = trustedSelectionProjectRoot(request);
-    if (!grant || grant.revoked || grant.superseded || !currentCouncilPolicy(grant) ||
+    if (!grant || grant.revoked || grant.superseded || !requestPolicyCurrent(grant, request) ||
         pendingIntentByThread.has(request.parentTaskId) ||
         (request.actor === 'codex' && activeKey !== `${request.parentTaskId}\u0000${request.originTurnId}`) ||
         (grant.projectRoot ?? null) !== (grantProjectRoot ?? null) ||
@@ -12124,7 +12130,7 @@ export function createAcpChildTaskHost(options = {}) {
       grantRoot === promptRoot;
     const grantRootMatches = grantRoot === (trustedSelectionProjectRoot(request) ?? null) ||
       ownerFollowUp || codexFollowUp;
-    if (!grant || grant.revoked || grant.superseded || !currentCouncilPolicy(grant) ||
+    if (!grant || grant.revoked || grant.superseded || !requestPolicyCurrent(grant, activeRequest) ||
         pendingIntentByThread.has(request.parentTaskId) ||
         !grantRootMatches ||
         !grant.agentKinds.has(request.agentKind) || !config ||
@@ -12268,7 +12274,7 @@ export function createAcpChildTaskHost(options = {}) {
         { ...childChoice(prior), allowOptionalEffort: true });
       selection = grantConfig ? trustedHostForConfig(grant, grantConfig) : null;
       resolvedGrantConfig = selection !== null ? grantConfig : null;
-      if (!grant || grant.revoked || grant.superseded || !currentCouncilPolicy(grant) ||
+      if (!grant || grant.revoked || grant.superseded || !requestPolicyCurrent(grant, request) ||
           !grantProjectMatchesSavedSession(prior, grantRoot, grantConfig) ||
           ((request.grantProjectRoot ?? null) !== null && request.grantProjectRoot !== grantRoot)) {
         return { selection: null, error: fail(
@@ -12672,11 +12678,20 @@ export function createAcpChildTaskHost(options = {}) {
     return created.selection;
   }
 
-  function currentCouncilPolicy(grant) {
+  // `unassigned` is for work that carries no council role. It stays covered when
+  // the project is cleanly switched to a commit without a council, because the
+  // exact tuple, access and approval all come from the grant. Roles never do.
+  function currentCouncilPolicy(grant, { unassigned = false } = {}) {
     if (!grant?.councilPreferences) return true;
-    try { grant.councilPolicyGuard.assertCurrent(); return true; }
+    try { grant.councilPolicyGuard.assertCurrent({ unassigned }); return true; }
     catch { return false; }
   }
+
+  const childCarriesNoRole = child => child?.continuity?.history?.at(-1)?.role == null;
+  // A Codex follow-up to a role session always carries that role as its assignment.
+  // Owner actions drop the assignment, so they never qualify here.
+  const requestPolicyCurrent = (grant, request) => currentCouncilPolicy(grant, {
+    unassigned: request?.actor === "codex" && request.councilAssignment == null });
 
   function grantAutoApprovalCurrent(grant, threadId) {
     if (grant?.autoApprovalGeneration == null) return false;
@@ -12684,7 +12699,7 @@ export function createAcpChildTaskHost(options = {}) {
     return snapshot?.enabled === true && snapshot.generation === grant.autoApprovalGeneration;
   }
 
-  function planApprovalCurrent(params) {
+  function planApprovalCurrent(params, { unassigned = false } = {}) {
     if (!options.checkPlanApproval) return true;
     const threadId = trimmed(params?.sourceThreadId ?? params?.threadId);
     const turnId = trimmed(params?.sourceTurnId ?? params?.turnId);
@@ -12694,24 +12709,42 @@ export function createAcpChildTaskHost(options = {}) {
     // model's tool arguments. Superseded, pending or revoked grants cannot
     // bypass the structured approval.
     const currentGrant = () => grant?.revoked === false && turnGrants.get(key) === grant &&
-      activeTurnByThread.get(threadId) === key && !pendingIntentByThread.has(threadId) && currentCouncilPolicy(grant);
+      activeTurnByThread.get(threadId) === key && !pendingIntentByThread.has(threadId) && currentCouncilPolicy(grant, { unassigned });
     const automaticPlan = currentGrant() && grantAutoApprovalCurrent(grant, threadId);
     const approved = options.checkPlanApproval(params, { autoApprove: automaticPlan }) === true;
-    return approved && currentCouncilPolicy(grant) &&
+    return approved && currentCouncilPolicy(grant, { unassigned }) &&
       (!automaticPlan || currentGrant() && grantAutoApprovalCurrent(grant, threadId));
   }
 
-  function planApprovalReason(params) {
+  // Names a hold on the turn's grant that the plan observer cannot see. The
+  // observer knows only the plan and its decision, so without this a changed
+  // policy reads as an unverified decision and prompts a needless new approval.
+  function planGrantHold(params, unassigned) {
+    const threadId = trimmed(params?.sourceThreadId ?? params?.threadId);
+    const turnId = trimmed(params?.sourceTurnId ?? params?.turnId);
+    const key = threadId !== null && turnId !== null ? threadId + "\u0000" + turnId : null;
+    const grant = key === null ? null : turnGrants.get(key);
+    if (!grant) return null;
+    const retired = grant.revoked !== false || activeTurnByThread.get(threadId) !== key ||
+      pendingIntentByThread.has(threadId);
+    if (retired) return grantAutoApprovalCurrent(grant, threadId) ? "grant-not-current" : null;
+    return currentCouncilPolicy(grant, { unassigned }) ? null : "council-policy-changed";
+  }
+
+  function planApprovalReason(params, { unassigned = false } = {}) {
     const allowed = new Set(["observer-not-active", "observer-stale", "input-conflict", "input-pending", "input-answer-unverified",
       "approval-response-pending", "explicit-refusal", "plan-not-observed", "approval-not-observed", "plan-changed", "decision-not-verified"]);
     try {
       const reason = options.explainPlanApproval?.(params);
-      return allowed.has(reason) ? reason : "diagnostic-unavailable";
+      if (!allowed.has(reason)) return "diagnostic-unavailable";
+      // A pending question, refusal or lost observer is still reported first.
+      const planOnly = ["plan-not-observed", "approval-not-observed", "plan-changed", "decision-not-verified"];
+      return planOnly.includes(reason) ? planGrantHold(params, unassigned) ?? reason : reason;
     } catch { return "diagnostic-unavailable"; }
   }
 
-  function planApprovalFailure(params) {
-    const status = planApprovalReason(params);
+  function planApprovalFailure(params, scope) {
+    const status = planApprovalReason(params, scope);
     if (status === "input-answer-unverified" || status === "input-pending" || status === "approval-response-pending") {
       const resolved = status === "input-answer-unverified" || status === "approval-response-pending";
       return fail(status === "approval-response-pending"
@@ -12722,6 +12755,17 @@ export function createAcpChildTaskHost(options = {}) {
         code: "council_plan_approval_required", delivery: "not-dispatched", planStatus: status,
         nextAction: resolved ? "Wait for the matching response. Do not repeat an answered decision."
           : "Check for an unanswered question. If already answered, wait for Desktop to receive the response.",
+      });
+    }
+    if (status === "council-policy-changed" || status === "grant-not-current") {
+      const policy = status === "council-policy-changed";
+      return fail(policy
+        ? "The project's Council policy no longer matches this turn's ACP grant. No session was started or resumed."
+        : "This turn's ACP grant is being replaced or is no longer current. No session was started or resumed.", {
+        code: "council_plan_approval_required", delivery: "not-dispatched", planStatus: status,
+        nextAction: policy
+          ? "Check whether the granted project was switched to a revision with a different .codex-council, or whether its files were edited, removed or left behind. Council-role work always needs the original checkout. Unassigned work may also run on a clean checkout of a commit without .codex-council, while the original branch is unchanged. If this task switched the project, switch back, read the grant again and retry; an approval of the unchanged plan still applies. If the policy change is intended, ask the owner to send the agent selection again. Another plan approval does not clear this hold."
+          : "Read the current grant and follow its approval state before retrying.",
       });
     }
     const nextAction = status === 'plan-not-observed'
@@ -12776,7 +12820,7 @@ export function createAcpChildTaskHost(options = {}) {
       try { capability.assertCurrent(); } catch { state = "revoked"; }
     } else if (owner) state = derivedGrantStillCurrent(request) ? "live" : "revoked";
     else if (grant === null) state = "lost";
-    else if (grant.revoked === true || grant.superseded === true || key !== activeKey || !currentCouncilPolicy(grant)) state = "revoked";
+    else if (grant.revoked === true || grant.superseded === true || key !== activeKey || !requestPolicyCurrent(grant, request)) state = "revoked";
     if (state === "live" && request.automaticResumeGuard && !request.automaticResumeGuard()) state = "revoked";
     const childId = request.childId ?? request.resumeChildId ?? null;
     return {
@@ -13512,7 +13556,7 @@ export function createAcpChildTaskHost(options = {}) {
     }
     const key = `${request.parentTaskId}\u0000${request.originTurnId}`;
     const grant = turnGrants.get(key);
-    if (!currentCouncilPolicy(grant)) return false;
+    if (!requestPolicyCurrent(grant, request)) return false;
     const allowOptionalEffort = isOptionalEffortContinuation(request);
     const selected = grantedChoice(grant?.agentConfigs, request.agentKind, request.agentConfig?.modelId,
       request.agentConfig?.effortId, { ...requestChoice(request), allowOptionalEffort });
@@ -13527,7 +13571,8 @@ export function createAcpChildTaskHost(options = {}) {
       selectionMatchesGrant &&
       evaluateOwnerRoleIntent({ role: request.councilAssignment?.role,
         preferences: grant.councilPreferences, legacyRoleMembers: grant.legacyRoleMembers, config: selected }).ok &&
-      planApprovalCurrent({ sourceThreadId: request.parentTaskId, sourceTurnId: request.originTurnId }) &&
+      planApprovalCurrent({ sourceThreadId: request.parentTaskId, sourceTurnId: request.originTurnId },
+        { unassigned: request.actor === "codex" && request.councilAssignment == null }) &&
       (request.dynamicFolderApproval == null ||
         projectFolderApprovalGeneration({ ...request.dynamicFolderApproval.tuple }, options.checkPlanFolderApproval) ===
           request.dynamicFolderApproval.generation) &&
@@ -22445,7 +22490,8 @@ export function createAcpChildTaskHost(options = {}) {
         pendingIntentByThread.has(identity.threadId) ||
         activeTurnByThread.get(identity.threadId) !== identity.key) return starting;
     const grant = turnGrants.get(identity.key);
-    if (!grant || grant.revoked || grant.superseded || !currentCouncilPolicy(grant)) return starting;
+    if (!grant || grant.revoked || grant.superseded ||
+        !currentCouncilPolicy(grant, { unassigned: childCarriesNoRole(child) })) return starting;
     const offered = new Set();
     for (const config of grantedChoicesMatching(grant.agentConfigs, child.agentKind, child.modelId, child.effortId,
         { ...childChoice(child), allowOptionalEffort: true }))
@@ -22460,7 +22506,7 @@ export function createAcpChildTaskHost(options = {}) {
     const grant = key == null ? null : turnGrants.get(key);
     const starting = !child && request.actor === "codex" && request.childId === null &&
       request.resumeChildId === null && request.reopenChildId === null;
-    if ((!child && !starting) || !grant || grant.revoked || grant.superseded || !currentCouncilPolicy(grant) ||
+    if ((!child && !starting) || !grant || grant.revoked || grant.superseded || !requestPolicyCurrent(grant, request) ||
         (child && child.parentTaskId !== request.parentTaskId) || pendingIntentByThread.has(request.parentTaskId) ||
         (request.originTurnId != null && key !== `${request.parentTaskId}\u0000${request.originTurnId}`) ||
         (request.sessionEffortGrant != null && request.sessionEffortGrant !== grant) ||
@@ -24855,7 +24901,7 @@ export function createAcpChildTaskHost(options = {}) {
               !ownerResume && !isCurrentMemoryGrant({ enabled: readAcpControlState(request.parentTaskId).enabled,
                 pending: pendingIntentByThread.has(request.parentTaskId), grant, config: request.agentConfig,
                 projectRoot: request.grantProjectRoot !== undefined ? request.grantProjectRoot : request.projectRoot,
-                policyCurrent: currentCouncilPolicy(grant) })) throw Error('ACP_OUTPUT_GRANT_UNAVAILABLE');
+                policyCurrent: requestPolicyCurrent(grant, request) })) throw Error('ACP_OUTPUT_GRANT_UNAVAILABLE');
         };
         outputBinding = openAgentOutputFolder({ ...selectedOutput, label: adapter.kind,
           existing: request.resumePrior?.outputFolder ?? null, assertGrant: assertOutputGrant });
@@ -24988,7 +25034,7 @@ export function createAcpChildTaskHost(options = {}) {
           isCurrentBrowserGrant({ enabled: readAcpControlState(request.parentTaskId).enabled,
             pending: pendingIntentByThread.has(request.parentTaskId), grant, config: request.agentConfig,
             projectRoot: request.grantProjectRoot !== undefined ? request.grantProjectRoot : request.projectRoot,
-            policyCurrent: currentCouncilPolicy(grant) });
+            policyCurrent: requestPolicyCurrent(grant, request) });
       };
       const browserGrantKey = activeTurnByThread.get(request.parentTaskId);
       const browserSeparator = browserGrantKey == null ? -1 : browserGrantKey.indexOf("\u0000");
@@ -25341,7 +25387,7 @@ export function createAcpChildTaskHost(options = {}) {
               isCurrentMemoryGrant({ enabled: readAcpControlState(request.parentTaskId).enabled,
                 pending: pendingIntentByThread.has(request.parentTaskId), grant, config: request.agentConfig,
                 projectRoot: request.grantProjectRoot !== undefined ? request.grantProjectRoot : request.projectRoot,
-                policyCurrent: currentCouncilPolicy(grant) });
+                policyCurrent: requestPolicyCurrent(grant, request) });
           },
         });
         // The sandboxed browser grant. A trusted-host child is governed by the
@@ -30313,7 +30359,8 @@ export function createAcpChildTaskHost(options = {}) {
         (intent.threadId === null || intent.threadId === call.threadId) &&
         (intent.committingKey === undefined || intent.committingKey === call.key));
       if (waitingForAutomaticGrant) await awaitGrantCommitSettlement(params);
-      if (!planApprovalCurrent(params)) return planApprovalFailure(params);
+      const scope = { unassigned: params.councilRole === undefined };
+      if (!planApprovalCurrent(params, scope)) return planApprovalFailure(params, scope);
     }
     if (codexCallAborted(call.callKey)) {
       return fail("this Codex tool call was cancelled before ACP dispatch");
@@ -30790,8 +30837,9 @@ export function createAcpChildTaskHost(options = {}) {
             ? { nextAction: "select_exact_council_member" } : {}),
         });
       }
-      if (!autopilot && !planApprovalCurrent(params))
-        return planApprovalFailure(params);
+      const planScope = { unassigned: requestedRole === undefined };
+      if (!autopilot && !planApprovalCurrent(params, planScope))
+        return planApprovalFailure(params, planScope);
       if (requestedRole !== undefined) {
         if (linkedChild?.targetMode !== undefined && linkedChild.targetMode !== "read-only" && !nativeOrigin)
           return fail("Codex cannot continue a writable council session");
@@ -32544,6 +32592,8 @@ export function createAcpChildTaskHost(options = {}) {
     const hasRoleSelection = Boolean(selected.councilPreferences?.mainRoles?.length) ||
       Object.values(selected.councilPreferences?.parallelAgents ?? {}).some(count => count > 0);
     let councilWorkflow;
+    const policyFreeCouncil = () => selected.councilPreferences
+      ? selected.grant.councilPolicyGuard.policyFreeCheckout()?.council ?? null : null;
     if (selected.agentConfigs.size === 0 && !hasRoleSelection) {
       councilWorkflow = { version: 3, selection: "none", state: "not-selected", held: false,
         mainMayExecute: true, executionMode: "main-executor",
@@ -32567,7 +32617,7 @@ export function createAcpChildTaskHost(options = {}) {
         roleIntent: { mode: 'unassigned', enabledRoles: [], candidateSeats: 'eligibility-only',
           instruction: 'Selected agents have no council roles. Omit council_role, phase_id and source_revision; use each tuple with its selected read-only, write-target or trusted-host access.' + (directWriterTargets ? ' For writable tuples, ' + directWriterTargets + '.' : '') },
         seats: {}, capacity: {}, implicitStages: false };
-    } else try{const declaration=await loadProjectCouncilDefaults({projectRoot:selected.projectRoot});
+    } else try{const declaration=policyFreeCouncil() ?? await loadProjectCouncilDefaults({projectRoot:selected.projectRoot});
       const turnPreferences = selected.councilPreferences ? validateCouncilPreferences(selected.councilPreferences, declaration.roles,
         [...selected.agentConfigs.values()]) : null;
       if (turnPreferences) assertActiveCouncilRoles(turnPreferences, declaration.roles, [...selected.agentConfigs.values()]);
@@ -32625,9 +32675,13 @@ export function createAcpChildTaskHost(options = {}) {
         pendingIntentByThread.has(finalIdentity.threadId) || finalGrant.agentConfigs !== selected.agentConfigs ||
         finalGrant.councilPreferences !== selected.councilPreferences)
       return fail("ACP grant changed while reading; retry the grant query");
+    const councilPolicyCurrent = currentCouncilPolicy(finalGrant, { unassigned: true });
+    const policyFreeCheckout = policyFreeCouncil() !== null;
+    if (policyFreeCheckout && hasRoleSelection && councilWorkflow.dispatch)
+      councilWorkflow.dispatch.nextAction = "This checkout has no Council, so council-role assignments and transfers are held until the project returns to the branch this turn was granted on. Selected agents may still take unassigned work, without council_role, phase_id or source_revision.";
     const autoApprovePlans = grantAutoApprovalCurrent(finalGrant, params.conversationId) &&
-      currentCouncilPolicy(finalGrant) && councilWorkflow.selection === "selected" && councilWorkflow.held !== true;
-    if (!autoApprovePlans && !councilWorkflow.held && councilWorkflow.selection === "selected") {
+      councilPolicyCurrent && councilWorkflow.selection === "selected" && councilWorkflow.held !== true;
+    if (!autoApprovePlans && !policyFreeCheckout && !councilWorkflow.held && councilWorkflow.selection === "selected") {
       councilWorkflow.dispatch.nextAction = "For work that fits the selected ACP agents, scope and post the ACP round plan and request owner approval before starting the assignment. Pending approval keeps that work with ACP. Main may take it after an explicit Decline or owner direction to Main.";
     }
     const currentReleaseRoute = [configuredWriterReleaseRoute, ...writerReleaseRoutes.values()]
@@ -32661,8 +32715,11 @@ export function createAcpChildTaskHost(options = {}) {
         autoApprovePlans,
         unassignedDirect: false,
         sessionSelection: "Before planning or dispatching a fresh session in either approval mode, use acp_list_child_tasks to check this chat's open sessions across turns. Reuse compatible sessions and retained findings. When the owning file is uncertain, use local evidence or a bounded diagnostic follow-up within existing access before opening a broader writer.",
-        planApproval: autoApprovePlans
-          ? "The owner enabled automatic ACP plan approval for this turn. Dispatch eligible selected agents within the owner request and exact current grant without posting an approval plan or requesting a decision. A pending decision or explicit refusal still holds dispatch."
+        planApproval: !councilPolicyCurrent
+          ? "ACP dispatch is held because the project's Council policy no longer matches this turn's grant. This does not mean the owner turned automatic approval off, and another plan approval does not clear it. If this task switched the granted project to a revision with a different .codex-council, or changed its files, switch back or restore them and read the grant again. If the policy change is intended, ask the owner to send the agent selection again."
+          : autoApprovePlans
+          ? (policyFreeCheckout ? "The project is on a commit without a Council; the policy verified for this turn still applies, and only unassigned work can be dispatched here. " : "") +
+            "The owner enabled automatic ACP plan approval for this turn. Dispatch eligible selected agents within the owner request and exact current grant without posting an approval plan or requesting a decision. A pending decision or explicit refusal still holds dispatch."
           : "Automatic ACP plan approval is off for this turn. Continue as orchestrator for the owner's selected agents, including unassigned agents. Display the standalone ACP round plan and obtain request_user_decision approval for its exact trimmed SHA-256 before starting that assignment. Pending approval keeps the assignment with ACP. Explain that Approve uses the council and Decline means Main handles the task directly, within existing task authority and without ACP dispatch. Give feedback is Revise: use its input to update the plan and ask again. Silence and dismissal choose neither option. A pending decision or explicit refusal holds dispatch. Unassigned work may proceed within the owner request and selected access without a council plan.",
         waiting: "For several children, use one acp_observe_child_task call with child_ids and until_ready:true (maximum eight children). Omit wait_seconds to use the owner's model-specific wait policy; an explicit 5-3600 seconds overrides it. It returns as soon as any child is ready; read its complete result, following artifact pages if needed, and wait again on the remaining children. For one child use child_id. Do not poll with reads; a wait deadline is not a failed task.",
         customReadOnly: "For an unassigned tuple, omit council_role, phase_id and source_revision and use a neutral label. Use its selected read-only, write-target or trusted-host access. For writable targets the host binds an intent and whole-target scope if omitted; supply a narrower write_scope when the owner requests one. Non-council task labels such as [task:benchmark] are allowed. Never infer a council role from configured eligibility.",
@@ -33555,10 +33612,11 @@ export function createAcpChildTaskHost(options = {}) {
       const key = activeTurnByThread.get(parentTaskId);
       const grant = key == null ? null : turnGrants.get(key);
       const grantCurrent = grant != null && !grant.revoked && !grant.superseded &&
-        currentCouncilPolicy(grant);
+        currentCouncilPolicy(grant, { unassigned: true });
       const active = grantCurrent && grant.agentKinds.size > 0;
       const turnId = key == null ? null : key.slice(parentTaskId.length + 1);
-      const approvalReason = active ? planApprovalReason({ sourceThreadId: parentTaskId, sourceTurnId: turnId }) : null;
+      const approvalReason = active ? planApprovalReason({ sourceThreadId: parentTaskId, sourceTurnId: turnId },
+        { unassigned: true }) : null;
       const approvalHolds = new Set(["explicit-refusal", "input-conflict", "input-pending", "input-answer-unverified",
         "observer-not-active", "observer-stale", "diagnostic-unavailable"]);
       const displayGrant = (selectedGrant, grantKey) => {

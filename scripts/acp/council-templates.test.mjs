@@ -7,7 +7,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { createRequire } from 'node:module';
 import { spawnSync } from 'node:child_process';
-import { initCouncilDirectory, loadCouncilDirectory, ROLE_NAMES } from './council-config.mjs';
+import { councilFilePath, initCouncilDirectory, loadCouncilDirectory, localizeInstallPrefix, ROLE_NAMES } from './council-config.mjs';
 import { portableMain, portableWorkflow, checkPortableBriefs,
   checkPortableTroubleshooting, portableTroubleshooting, renderPortableTroubleshooting,
   writePortableTroubleshooting, readProjectGuidance } from './council-template-gen.mjs';
@@ -77,6 +77,20 @@ test("generator check reports portable drift without writing and shipped briefs 
   const authority = read(path.join(skill, "briefs/references/authority-and-targets.md"));
   assert.match(authority, /## Existing-file handoffs and route selection/);
   assert.match(authority, /Do not retry the same declaration under a different spelling/);
+});
+
+test('portable Main holds generation when the cold-session policy loses its owner authority', () => {
+  const current = readProjectGuidance(repo, 'orchestrator.md');
+  assert.doesNotThrow(() => portableMain(current));
+  for (const [rule, weaker] of [
+    [/requesting\s+explicit\s+owner\s+authorization\s+for\s+a\s+replacement/, 'opening a replacement'],
+    [/Close\s+the\s+retained\s+session\s+only\s+on\s+the\s+owner's\s+separate\s+closure\s+instruction/,
+      'Close the retained session when it is cold'],
+  ]) {
+    const changed = current.replace(rule, weaker);
+    assert.notEqual(changed, current, 'the control changes the policy');
+    assert.throws(() => portableMain(changed), /review the changed cold-session policy/);
+  }
 });
 
 test('Main and paired defaults track current guidance without inheriting effect authority', () => {
@@ -207,7 +221,7 @@ test('fresh initialization resolves every local Markdown link and anchor inside 
   const council = path.join(root, '.codex-council');
   const documents = ['README.md', 'orchestrator.md', 'references/paired-role-workflow.md', ...ROLE_NAMES.map(role => role + '.md')];
   for (const relative of documents) {
-    const file = path.join(council, relative);
+    const file = councilFilePath(council, relative);
     for (const [, link] of read(file).matchAll(/\[[^\]]*\]\(([^)]+)\)/g)) {
       if (/^[a-z]+:/i.test(link)) continue;
       const [target, anchor] = link.split('#');
@@ -269,28 +283,37 @@ for (const relative of ['README.md', 'references/paired-role-workflow.md']) {
 test('fresh councils contain the tracked agent configuration', t => {
   const root = fixture(t); assert.equal(initCouncilDirectory(root).ok, true);
   const council = path.join(root, '.codex-council');
-  const config = JSON.parse(read(path.join(council, 'agents.json')));
+  const config = JSON.parse(read(path.join(council, 'config/agents.json')));
   assert.equal(config.schemaVersion, 1);
   assert.deepEqual(Object.keys(config.agents), [...ACP_AGENT_KINDS]);
   assert.equal(Object.keys(config.agents).length, 12);
   assert.ok(Object.values(config.agents).every(state => state === 'disabled'));
-  for (const relative of ['ACP-INSTALL.md', 'local.jsonc.example'])
-    assert.equal(read(path.join(council, relative)), read(path.join(skill, 'briefs', relative)));
-  assert.match(read(path.join(council, 'README.md')), /\(ACP-INSTALL\.md\)/);
-  assert.match(read(path.join(council, 'config.jsonc')), /ACP-INSTALL\.md/);
+  // Only the install prefix and the organized locations may differ from the packaged text.
+  const packaged = relative => localizeInstallPrefix(read(path.join(skill, 'briefs', relative)));
+  assert.equal(read(path.join(council, 'setup/ACP-INSTALL.md')), packaged('ACP-INSTALL.md')
+    .replaceAll('](config.jsonc.example)', '](../config/config.jsonc.example)')
+    .replaceAll('.codex-council/.brief-baselines.json', '.codex-council/config/.brief-baselines.json')
+    .replaceAll('.codex-council/agents.json', '.codex-council/config/agents.json'));
+  assert.equal(read(path.join(council, 'config/local.jsonc.example')), packaged('local.jsonc.example')
+    .replaceAll('.codex-council/local.jsonc', '.codex-council/config/local.jsonc'));
+  for (const flat of ['agents.json', 'config.jsonc', 'local.jsonc.example', 'ACP-INSTALL.md', 'orchestrator.md'])
+    assert.equal(fs.existsSync(path.join(council, flat)), false, flat + ' has no second top-level copy');
+  assert.match(read(path.join(council, 'README.md')), /\(setup\/ACP-INSTALL\.md\)/);
+  assert.match(read(path.join(council, 'config/config.jsonc')), /ACP-INSTALL\.md/);
 });
 
 test('local.jsonc.example stays ignored-copy guidance and is a valid no-op overlay once copied', t => {
   const root = fixture(t); initCouncilDirectory(root);
   const council = path.join(root, '.codex-council');
-  const example = read(path.join(council, 'local.jsonc.example'));
-  assert.match(example, /cp \.codex-council\/local\.jsonc\.example \.codex-council\/local\.jsonc/);
+  const example = read(path.join(council, 'config/local.jsonc.example'));
+  assert.match(example, /cp -n \.codex-council\/config\/local\.jsonc\.example \.codex-council\/config\/local\.jsonc$/m);
   assert.match(example, /gitignored/);
   assert.match(example, /replaces that COMPLETE role block/);
   const before = loadCouncilDirectory(root);
   assert.equal(before.localText, null, 'the example itself is never loaded');
-  fs.copyFileSync(path.join(council, 'local.jsonc.example'), path.join(council, 'local.jsonc'));
+  fs.copyFileSync(path.join(council, 'config/local.jsonc.example'), path.join(council, 'config/local.jsonc'));
   const after = loadCouncilDirectory(root);
+  assert.equal(after.localText, example, 'the documented destination is the overlay that loads');
   assert.equal(after.ok, true, after.errors.join('; '));
   assert.deepEqual(after.roles, before.roles);
 });

@@ -10,6 +10,8 @@ import vm from 'node:vm';
 import { createChildTaskStore } from './child-task-store-v2.mjs';
 import { createChildTransferLedger } from './host-child-transfer-ledger.mjs';
 import { createAcpChildTaskHost } from './host-child-task-service.mjs';
+import { createPlanApprovalStore } from './host-plan-approval-store.mjs';
+import { readProjectAgentConfig } from './host-agent-config.mjs';
 import { loadProjectCouncilDefaults } from './host-council-defaults.mjs';
 import { dispatchNative } from './host-native-dispatch.mjs';
 import { catalogSelectionRefused, beforeTransportRefusal } from './host-catalog-lease.mjs';
@@ -19,7 +21,7 @@ import { createTrustedHostScopeManager } from './host-trusted-host-scopes.mjs';
 const require = createRequire(import.meta.url);
 const { rendererBridgeSource } = require('./host-renderer-bridge.js');
 const { ROUTES } = require('./host-main-bridge.js');
-const { coreIngress, mcpIngress, observeMcpSource } = require('./host-native-origin.js');
+const { checkPlanApproval, coreIngress, explainPlanApproval, mcpIngress, observeMcpSource, observePlanApproval } = require('./host-native-origin.js');
 
 const HASH = 'a'.repeat(64);
 const models = ['first', 'second', 'ordinary', 'opus[1m]'].map(id => ({ id, label: id,
@@ -74,8 +76,9 @@ async function fixture(t, targetModes = ['read-only', 'isolated-worktree', 'curr
       modelDiscovery: { source: 'acp-session-config', observedAt: new Date().toISOString() } }),
     discoverModelOptions: async () => ({ refreshed: controls.discovers === true }),
     resolveTarget: async ({ target, targetMode }) => ({ target: targetMode === 'current-branch' ? root : (target ?? '/workspace') }),
-    createSession: async ({ childId, selection, trustedHost }) => {
-      if (controls.onCreate) await controls.onCreate(childId);
+    createSession: async (input) => {
+      const { childId, selection, trustedHost } = input;
+      if (controls.onCreate) await controls.onCreate(childId, input);
       if (controls.preflightError) throw controls.preflightError;
       if (controls.startupError) throw controls.startupError;
       sessions.push({ model: selection.modelId, host: trustedHost != null });
@@ -860,6 +863,139 @@ test('independent native settled trusted-host starts bind while a same-child sen
     await Promise.allSettled(calls);
     await service.shutdown();
   }
+});
+
+// The reported failure: unassigned DeepSeek sessions with trusted full-host access and
+// isolated worktrees, started while the granted project is checked out at a commit without a Council.
+for (const automatic of [true, false])
+test(`unassigned trusted DeepSeek worktrees start from each policy-free snapshot under one ${automatic ? 'automatic' : 'manually approved'} grant`, async t => {
+  const kind = 'deepseek', targetMode = 'isolated-worktree', role = 'code-reviewer';
+  const home = await mkdtemp(path.join(os.tmpdir(), 'trusted-snapshot-home-'));
+  t.after(() => rm(home, { recursive: true, force: true }));
+  const { service, sessions, base, controls, root } = await fixture(t, [targetMode], async stateRoot => ({
+    planApprovalStore: createPlanApprovalStore({ rootDir: stateRoot }), readProjectAgentConfig, explainPlanApproval,
+    checkPlanApproval: (params, context) => checkPlanApproval(params, home, context) }), { kind });
+  const threadId = randomUUID(), turnId = randomUUID(), council = path.join(root, '.codex-council');
+  const git = (...args) => execFileSync('git', ['-C', root, '-c', 'user.name=fixture', '-c', 'user.email=fixture@example.invalid',
+    '-c', 'commit.gpgsign=false', '-c', 'core.hooksPath=/dev/null', ...args], { encoding: 'utf8', stdio: 'pipe' }).trim();
+  const roleNames = ['investigator', 'planner', 'architect', 'workhorse', 'critic', role];
+  await mkdir(council);
+  await writeFile(path.join(council, 'config.jsonc'), JSON.stringify({ version: 2, roles: Object.fromEntries(roleNames.map(name =>
+    [name, { quorum: 0, width: 1, seats: name === role ? [{ agent: kind, model: 'second', 'reasoning-effort': 'high' }] : [] }])) }));
+  await writeFile(path.join(council, 'agents.json'), JSON.stringify({ schemaVersion: 1, agents: { [kind]: 'enabled' } }));
+  await writeFile(path.join(council, role + '.md'), '# Code Reviewer\n\nBounded fixture review.\n');
+  await writeFile(path.join(council, '.gitignore'), '/model-catalog.jsonc\n');
+  await writeFile(path.join(root, '.git/info/exclude'), '/state/\n');
+  git('checkout', '-q', '-B', 'main'); git('add', '.'); git('commit', '-qm', 'council');
+  const commits = { main: git('rev-parse', 'HEAD') };
+  git('checkout', '-q', '--orphan', 'snapshot-a'); git('rm', '-rfq', '.');
+  for (const name of ['a', 'b']) {
+    if (name === 'b') git('checkout', '-q', '-b', 'snapshot-b');
+    await writeFile(path.join(root, 'skill.md'), 'snapshot ' + name + '\n'); git('add', 'skill.md'); git('commit', '-qm', name);
+    commits['snapshot-' + name] = git('rev-parse', 'HEAD');
+  }
+  git('checkout', '-q', 'main');
+  await writeFile(path.join(council, 'model-catalog.jsonc'), '{}\n');
+
+  const turn = { id: turnId, status: 'inProgress', items: [] };
+  const connection = { hostId: 'local', connection: {}, disposed: false, isLocalAppServerConnection: () => true,
+    captureRequestLifetime: () => () => {}, registerInternalNotificationHandler: () => () => {},
+    readThread: async () => ({ id: threadId, cwd: root, turns: [turn] }) };
+  const started = { method: 'turn/started', params: { threadId, turn } };
+  observeMcpSource(connection, started); observePlanApproval(connection, started);
+  const { turnPolicy } = await loadProjectCouncilDefaults({ projectRoot: root });
+  if (automatic) assert.equal(service.setPlanAutoApproval({ conversationId: threadId, enabled: true, operationId: 'a'.repeat(32),
+    expectedRevision: service.readPlanAutoApproval({ conversationId: threadId }).json.revision }).ok, true);
+  const modelIds = ['first', 'second'];
+  const draft = { ...base, conversationId: threadId, agentConfigs: modelIds.map(id => ({ ...config(id, targetMode), kind })),
+    trustedHosts: modelIds.map(id => ({ ...hostChoice(id), agentKind: kind })),
+    councilPreferences: { version: 1, revision: turnPolicy.revision, rankWorkhorses: false, autoApprovePlans: automatic,
+      parallelAgents: Object.fromEntries(roleNames.map(name => [name, name === role ? 1 : 0])) } };
+  const prepared = await service.prepareGrant(draft); assert.equal(prepared.ok, true, prepared.error);
+  const committed = await service.grantCommit({ ...draft, threadId, turnId, intentId: prepared.json.intentId });
+  assert.equal(committed.ok, true, committed.error);
+
+  // What the adapter is actually handed, read from the workspace at provider contact.
+  const reached = [];
+  controls.onCreate = (childId, input) => {
+    const cwd = input.target, at = (...args) => execFileSync('git', ['-C', cwd, ...args], { encoding: 'utf8' }).trim();
+    reached.push({ childId, cwd, head: at('rev-parse', 'HEAD'), files: at('ls-files').split('\n'), targetMode: input.targetMode,
+      accessMode: input.trustedHost?.selection?.snapshot().accessMode ?? null, model: input.selection.modelId });
+  };
+  let sent = 0;
+  const send = (message, overrides = {}) => {
+    const callId = randomUUID();
+    const args = { agent_kind: kind, model_id: 'first', effort_id: 'high', target_mode: targetMode, message, completion: 'settled',
+      purpose_label: '[task:benchmark] ' + message, intent_id: 'snapshot_' + ++sent, ...overrides };
+    const item = { type: 'mcpToolCall', id: callId, server: 'codex_app', tool: 'acp_send_child_task', status: 'inProgress',
+      arguments: structuredClone(args) };
+    turn.items.push(item);
+    observeMcpSource(connection, { method: 'item/started', params: { threadId, turnId, item } });
+    return mcpIngress(() => connection, { callerSource: 'codex', hostId: 'local',
+      params: { namespace: item.server, tool: item.tool, threadId, turnId, callId, arguments: args } },
+    new AbortController().signal, (origin, input, witnesses) => dispatchNative(service, origin, input, witnesses), coreIngress)
+      .then(frame => JSON.parse(frame.contentItems[0].text));
+  };
+  const source = { conversationId: threadId, sourceThreadId: threadId, sourceTurnId: turnId, sourceHostId: 'local' };
+  const grant = async () => (await service.codexGrant(source)).json;
+  const original = await grant();
+  assert.equal(original.orchestrationPolicy.autoApprovePlans, automatic);
+
+  if (!automatic) {
+    git('checkout', '-q', 'snapshot-a');
+    const unapproved = await send('unapproved');
+    assert.equal(unapproved.ok, false); assert.equal(unapproved.planStatus, 'plan-not-observed'); assert.equal(reached.length, 0);
+    const text = ['ACP round plan:', '', '- Objective: Compare the snapshots.', '- Council this turn: Unassigned DeepSeek.',
+      '- Who gets what, and why: One fresh session per snapshot.', '- Access: Trusted host, isolated worktrees.', '- Bounds: Six prompts.'].join('\n');
+    const scope = { threadId, turnId }, profile = 'a'.repeat(64), itemId = 'decision-call';
+    observePlanApproval(connection, { method: 'item/completed', params: { ...scope, item: { type: 'agentMessage', id: 'plan', text } } });
+    observePlanApproval(connection, { id: 7, method: 'item/tool/requestUserInput', params: { ...scope, itemId, questions: [{ id: 'decision',
+      header: 'Approval', question: 'Approve?', isOther: false, isSecret: false,
+      options: ['Approve', 'Decline', 'Give feedback'].map(label => ({ label })) }] } });
+    observePlanApproval(connection, { id: 7, result: { answers: { decision: { answers: ['Approve'] } } } }, true);
+    const journal = path.join(home, 'structured-user-decisions', profile);
+    await mkdir(journal, { recursive: true, mode: 0o700 });
+    const digest = value => 'sha256:' + createHash('sha256').update(value).digest('hex');
+    await writeFile(path.join(journal, 'journal.json'), JSON.stringify({ schema_version: 2, records: [{ key: 'fixture',
+      binding: { schema_version: 1, namespace: 'codex_app', tool: 'request_user_decision', mode: 'approval', profile_id: profile,
+        auth_mode: 'fixture', auth_revision: 0, host_id: 'fixture', thread_id: threadId, turn_id: turnId, call_id: itemId,
+        decision_id: 'snapshots', version: '1', artifact_digest: digest(text), request_digest: digest('request') },
+      state: { status: 'resolved', disposition: 'approved', answers: ['Approve'], resolved_at_ms: Date.now() } }] }), { mode: 0o600 });
+  }
+
+  const worktrees = new Set();
+  for (const branch of ['snapshot-a', 'snapshot-b', 'main']) {
+    git('checkout', '-q', branch);
+    const before = reached.length, report = await grant();
+    assert.equal(report.orchestrationPolicy.autoApprovePlans, automatic, branch + ' reports the owner\'s own setting');
+    assert.match(report.orchestrationPolicy.planApproval, automatic ? /The owner enabled automatic/ : /approval is off for this turn/);
+    assert.deepEqual(report.agents, original.agents, branch + ' changes no granted tuple, target or access');
+    const results = await Promise.all([send(branch + ' one'), send(branch + ' two')]);
+    for (const result of results) assert.equal(result.ok, true, branch + ': ' + (result.error ?? result.code));
+    const arrived = reached.slice(before); assert.equal(arrived.length, 2);
+    for (const contact of arrived) {
+      assert.equal(contact.head, commits[branch], branch + ' is the commit the adapter works in');
+      assert.equal(contact.files.includes('skill.md'), branch !== 'main');
+      assert.equal(contact.files.some(file => file.startsWith('.codex-council/')), branch === 'main');
+      assert.equal(contact.accessMode, 'trusted-full-host'); assert.equal(contact.targetMode, targetMode);
+      assert.notEqual(contact.cwd, root); worktrees.add(contact.cwd);
+    }
+    assert.equal(git('branch', '--show-current'), branch, 'the project checkout itself is untouched');
+  }
+  assert.equal(worktrees.size, 6); assert.equal(controls.prompts.length, 6);
+  assert.ok(sessions.every(session => session.host === true));
+
+  // The same grant still refuses what it never covered.
+  git('checkout', '-q', 'snapshot-a');
+  for (const [name, overrides] of Object.entries({ 'council role': { model_id: 'second', council_role: role, phase_id: 'review',
+    source_revision: commits['snapshot-a'], purpose_label: '[code-reviewer] Review', write_scope: { prefixes: ['reviews'] } },
+  'shared checkout': { target_mode: 'current-branch' }, 'ungranted model': { model_id: 'ordinary' } })) {
+    const refused = await send(name, overrides);
+    assert.equal(refused.ok, false, name); if (name === 'council role') assert.equal(refused.planStatus, 'council-policy-changed');
+  }
+  await mkdir(path.join(council, 'config'));
+  assert.equal((await send('leftover policy')).planStatus, 'council-policy-changed');
+  assert.equal(reached.length, 6); assert.equal(controls.prompts.length, 6);
 });
 
 test('a trusted send refuses a tuple whose config drops the worktree ceiling', async t => {

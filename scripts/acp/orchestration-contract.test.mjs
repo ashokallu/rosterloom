@@ -256,9 +256,16 @@ test("rolling concurrency refills independent slots without crossing safety barr
   assert.match(bundledParallel, /including prompts from earlier roles/);
   assert.match(bundledParallel, /Tool errors can be non-JSON text: check the content shape and catch parsing failures/);
   assert.match(bundledParallel, /Never print those objects whole, even after successful decoding/);
-  assert.match(bundledParallel, /Writable new-child sends use `completion: "settled"`/);
-  assert.match(bundledParallel, /existing-child follow-up, use `completion: "accepted"`/);
-  assert.match(bundledParallel, /`completion: "dispatch"` is restricted to read-only sends/);
+  // Early acceptance of a writable start needs an advertised mode, and never
+  // stands in for the writer fences or the final result.
+  for (const text of [parallel, bundledParallel].map(value => value.replace(/\s+/g, " "))) {
+    assert.match(text, /When the current tool advertises acceptance for fresh native writable starts, send each with `completion: "accepted"`, its own `intent_id`, and the admitted write scope/);
+    assert.match(text, /Observe that exact prompt separately/);
+    assert.match(text, /The host retains its writer fences and reports the final result through observation and intent readback/);
+    assert.match(text, /If the current tool lacks this mode, use `"settled"` from the start/);
+    assert.match(text, /For an existing-child follow-up use `"accepted"` when advertised for that session/);
+    assert.match(text, /`completion: "dispatch"` is restricted to read-only sends/);
+  }
 });
 
 test("interrupted rounds reconcile receipts before interpreting filtered lists", () => {

@@ -696,5 +696,16 @@ test("the private native relay preserves retired and responded approval state ac
   await flush();
   assert.notEqual(explainPlanApproval(source, home), "approval-response-pending",
     "the relayed responded state clears the wait");
+  // The plan is unchanged and the record verifies, but a retired request never becomes the turn's approval.
+  assert.equal(checkPlanApproval(source, home, { autoApprove: false }), false,
+    "a late response to a retired request grants no manual approval");
+  assert.equal(checkPlanApproval(source, home, { autoApprove: true }), true);
+
+  // Only a fresh, separately verified approval of the same plan authorizes manually.
+  ask(53, "call_retired_b3", "Approval", ["Approve", "Decline", "Give feedback"]);
+  answer(53, "Approve");
+  await flush();
+  assert.equal(checkPlanApproval(source, home, { autoApprove: false }), false, "the fresh approval is not yet recorded");
+  writeRecords([makeRecord("call_retired_b1", plan1), makeRecord("call_retired_b3", plan1)]);
   assert.equal(checkPlanApproval(source, home, { autoApprove: false }), true);
 });

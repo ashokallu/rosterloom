@@ -93,7 +93,12 @@ context.
   if (text.includes("cancel under this standing\n  authority") ||
       !text.includes("session's automatic-resume state first"))
     throw new Error("review the changed confirmed-failure recovery policy");
-  text=replaceOnce(text,"Under this project's adopted Fable v3 workflow","Subject to this project's explicit cold-session policy");
+  // Cold-session guidance is now reuse-first and portable as written. Hold
+  // generation if it stops asking for owner authority to replace or close.
+  const prose = text.replace(/\s+/g, " ");
+  if (!prose.includes("requesting explicit owner authorization for a replacement") ||
+      !prose.includes("Close the retained session only on the owner's separate closure instruction"))
+    throw new Error("review the changed cold-session policy");
   text=replaceOnce(text,"../plugins/openai-bundled/plugins/acp-client/skills/acp-client-orchestration/references/parallel-dispatch.md","references/parallel-dispatch.md");
   text=replaceOnce(text,"../plugins/openai-bundled/plugins/acp-client/skills/acp-client-orchestration/references/workhorse-recovery.md","references/workhorse-recovery.md");
   text=replaceOnce(text,"../plugins/openai-bundled/plugins/acp-client/skills/acp-client-orchestration/references/authority-and-targets.md#existing-file-handoffs-and-route-selection","references/authority-and-targets.md#existing-file-handoffs-and-route-selection");

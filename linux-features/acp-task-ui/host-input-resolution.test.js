@@ -487,6 +487,11 @@ test("a retired remotely resolved approval never blocks a newer verified approva
     assert.equal(checkPlanApproval(turn.scope, home, { autoApprove: false }), false, "no manual approval was ever observed");
     assert.equal(explainPlanApproval(turn.scope, home), "approval-response-pending");
     assert.equal(checkPlanApproval(turn.scope, home, { autoApprove: true }), true);
+    // Its late positive response ends the wait for the unchanged plan, and still grants nothing manually.
+    turn.answer(1, "Approve");
+    assert.notEqual(explainPlanApproval(turn.scope, home), "approval-response-pending");
+    assert.equal(checkPlanApproval(turn.scope, home, { autoApprove: false }), false);
+    assert.equal(checkPlanApproval(turn.scope, home, { autoApprove: true }), true);
   }
 
   // C. A retired remote approval of the earlier plan, then a revised plan and a fresh local approval of it.
@@ -544,15 +549,16 @@ test("a retired remotely resolved approval never blocks a newer verified approva
     turn.post("plan-2", plan2);
     turn.ask(3, "call_e3", approvalQuestion);
     turn.answer(3, "Approve");
+    // The superseded approval never authorizes the revised plan by itself. Check that before the
+    // replacement is verified: a decision verified once stays verified for its turn.
+    writeDecisionJournal(home, [record(turn, "call_e1")]);
+    assert.equal(checkPlanApproval(turn.scope, home, { autoApprove: false }), false);
     writeDecisionJournal(home, [record(turn, "call_e1"), record(turn, "call_e3", { artifactDigest: digest2 })]);
     assert.equal(checkPlanApproval(turn.scope, home, { autoApprove: false }), true, "the replacement is approved");
     if (lateAfterReplacement) turn.answer(1, "Approve");
     assert.equal(checkPlanApproval(turn.scope, home, { autoApprove: false }), true,
       "a late positive response does not revoke the replacement approval");
     assert.notEqual(explainPlanApproval(turn.scope, home), "explicit-refusal");
-    // The superseded approval still never authorizes the revised plan by itself.
-    writeDecisionJournal(home, [record(turn, "call_e1")]);
-    assert.equal(checkPlanApproval(turn.scope, home, { autoApprove: false }), false);
     // Without a verifiable record for the superseded request the turn stays held.
     writeDecisionJournal(home, [record(turn, "call_e3", { artifactDigest: digest2 })]);
     assert.equal(checkPlanApproval(turn.scope, home, { autoApprove: true }), false,
@@ -573,5 +579,13 @@ test("a retired remotely resolved approval never blocks a newer verified approva
     writeDecisionJournal(home, [record(turn, "call_e4", { disposition: "declined", answers: ["Decline"] }),
       record(turn, "call_e6", { artifactDigest: digest2 })]);
     assert.equal(checkPlanApproval(turn.scope, home, { autoApprove: true }), false, "a genuine late decline still refuses");
+    assert.equal(checkPlanApproval(turn.scope, home, { autoApprove: false }), false);
+    assert.equal(explainPlanApproval(turn.scope, home), "explicit-refusal");
+    // Only a fresh verified approval of the displayed plan clears it.
+    turn.ask(4, "call_e7", approvalQuestion);
+    turn.answer(4, "Approve");
+    assert.equal(checkPlanApproval(turn.scope, home, { autoApprove: true }), false, "the fresh approval is not verified yet");
+    writeDecisionJournal(home, [record(turn, "call_e7", { artifactDigest: digest2 })]);
+    assert.equal(checkPlanApproval(turn.scope, home, { autoApprove: false }), true);
   }
 });

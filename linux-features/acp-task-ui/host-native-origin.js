@@ -115,14 +115,16 @@ function observePlanApproval(connection, event, response = false) {
         ? answers.decision.answers[0] : null;
       const answeredChoice = Array.isArray(pending.choiceLabels) && typeof picked === "string" &&
         pending.choiceLabels.includes(picked);
-      if (pending.approvalLike && !approvedBeforePlan && !answeredChoice) turn.explicitRefusal = true;
+      // A refusal that arrives after an approval withdraws it. Otherwise
+      // verifying that earlier approval would clear the later refusal.
+      if (pending.approvalLike && !approvedBeforePlan && !answeredChoice) { turn.explicitRefusal = true; turn.approval = null; }
       return;
     }
     const approved = answers && Object.keys(answers).length === 1 &&
       JSON.stringify(answers.decision?.answers) === '["Approve"]';
     if (!approved) {
       turn.resolvedPending.splice(retiredIndex, 1);
-      turn.explicitRefusal = true;
+      turn.explicitRefusal = true; turn.approval = null;
     } else {
       // A positive response has arrived. The retired request stays for journal verification, which
       // judges it against its own recorded decision: when a later plan superseded it, the verifier

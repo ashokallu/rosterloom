@@ -18,7 +18,7 @@ export const MIGRATION_MAP = Object.freeze([
   ...into("setup", ["ACP-INSTALL.md"]),
   ...into("config", [
     "config.jsonc", "config.jsonc.example", "local.jsonc", "local.jsonc.example",
-    "agents.json", ".brief-baselines.json",
+    "agents.json", "role-policy.jsonc", ".brief-baselines.json",
   ]),
 ]);
 const IGNORE_LINE = "/config/local.jsonc";

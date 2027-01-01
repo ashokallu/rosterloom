@@ -244,6 +244,110 @@ test('council policy guard supports linked worktrees and binds their Git pointer
   assert.throws(() => guard.assertCurrent(), /replaced|changed|Git|checkout/, 'replacing the pointer is refused even if its text is unchanged');
 });
 
+// Real checkouts of a committed council, its policy-free ancestor and a changed one.
+async function switchableCheckout(t) {
+  const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'acp-council-switch-')));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const git = (...args) => execFileSync('git', ['-C', root, '-c', 'user.name=fixture', '-c', 'user.email=fixture@example.invalid',
+    '-c', 'commit.gpgsign=false', '-c', 'core.hooksPath=/dev/null', ...args], { encoding: 'utf8', stdio: 'pipe' }).trim();
+  const council = path.join(root, '.codex-council'), file = path.join(council, 'config.jsonc');
+  execFileSync('git', ['init', '-q', '-b', 'main', root]);
+  git('commit', '-q', '--allow-empty', '-m', 'before the council'); git('branch', 'snapshot');
+  fs.mkdirSync(council); fs.writeFileSync(file, JSON.stringify(config()));
+  fs.writeFileSync(path.join(council, '.gitignore'), '/local.jsonc\n/model-catalog.jsonc\n');
+  git('add', '.'); git('commit', '-q', '-m', 'council');
+  const revision = (await loadProjectCouncilDefaults({ projectRoot: root })).turnPolicy.revision;
+  const unassigned = guard => guard.assertCurrent({ unassigned: true });
+  return { root, git, council, file, unassigned, guard: () => createCouncilPolicyGuard(root, revision) };
+}
+
+test('council policy guard accepts only a clean switch to a commit without the council, for unassigned work', async t => {
+  const { root, git, council, file, unassigned, guard: create } = await switchableCheckout(t);
+  const guard = create();
+  const refused = message => { assert.throws(() => unassigned(guard), undefined, message); assert.equal(guard.policyFreeCheckout(), null, message); };
+  const allowed = () => { assert.doesNotThrow(() => unassigned(guard)); assert.ok(guard.policyFreeCheckout()); };
+  // Missing at the original commit is a deletion, whatever state the index is in.
+  fs.renameSync(council, council + '.away'); refused('deleted on disk');
+  git('rm', '-rq', '--cached', '.codex-council'); refused('deletion staged');
+  git('reset', '-q'); fs.renameSync(council + '.away', council); assert.doesNotThrow(() => unassigned(guard));
+
+  git('checkout', '-q', 'snapshot'); assert.equal(fs.existsSync(council), false); allowed();
+  assert.throws(() => guard.assertCurrent(), undefined, 'role work needs the policy on disk');
+  git('checkout', '-q', '--detach'); allowed();
+  // Anything council-shaped on disk or in the index is an override.
+  fs.mkdirSync(council); allowed();
+  for (const name of ['local.jsonc', 'config.jsonc', 'agents.json', 'notes.md', '.gitignore']) {
+    fs.writeFileSync(path.join(council, name), '{}'); refused(name); fs.rmSync(path.join(council, name)); }
+  fs.symlinkSync('/dev/null', path.join(council, 'model-catalog.jsonc')); refused('linked catalog');
+  fs.rmSync(path.join(council, 'model-catalog.jsonc')); fs.rmdirSync(council);
+  fs.symlinkSync('missing', council); refused('dangling link'); fs.rmSync(council);
+  git('checkout', 'main', '--', '.codex-council'); refused('staged and restored policy');
+  fs.rmSync(council, { recursive: true }); refused('policy staged only');
+  git('reset', '-q'); allowed();
+  // The original branch must still name the commit the grant was checked against.
+  const main = git('rev-parse', 'main');
+  git('update-ref', 'refs/heads/main', 'snapshot'); refused('original branch moved');
+  git('update-ref', '-d', 'refs/heads/main'); refused('original branch deleted');
+  git('update-ref', 'refs/heads/main', main); allowed();
+  git('pack-refs', '--all'); allowed();
+  git('update-ref', 'refs/heads/main', 'snapshot'); refused('packed branch moved');
+  git('update-ref', 'refs/heads/main', main); allowed();
+  process.env.GIT_DIR = path.join(root, '.git');
+  try { refused('redirected Git'); } finally { delete process.env.GIT_DIR; }
+
+  git('checkout', '-q', 'main');
+  assert.doesNotThrow(() => guard.assertCurrent(), 'the recreated directory holds the original committed policy');
+  assert.equal(guard.policyFreeCheckout(), null);
+  // Once accepted, the recreated directory is bound as the original was.
+  fs.renameSync(council, council + '.old'); fs.cpSync(council + '.old', council, { recursive: true });
+  fs.appendFileSync(path.join(council, '.gitignore'), '/extra\n');
+  assert.throws(() => guard.assertCurrent(), /replaced/, 'a replaced, edited directory is not a return');
+  fs.rmSync(council, { recursive: true }); fs.renameSync(council + '.old', council); assert.doesNotThrow(() => guard.assertCurrent());
+  git('checkout', '-q', '-b', 'changed');
+  const policy = { version: 1, roles: structuredClone(parseCouncilRolePolicy(null).roles) };
+  policy.roles.planner['parallel-agents'] = 2;
+  fs.writeFileSync(path.join(council, 'role-policy.jsonc'), JSON.stringify(policy)); git('add', '.'); git('commit', '-qm', 'changed');
+  refused('another commit with a changed policy');
+  git('checkout', '-q', 'main'); assert.doesNotThrow(() => guard.assertCurrent());
+  fs.renameSync(path.join(root, '.git'), path.join(root, '.git-away'));
+  execFileSync('git', ['clone', '-q', '--bare', path.join(root, '.git-away'), path.join(root, '.git')]);
+  execFileSync('git', ['-C', root, 'config', 'core.bare', 'false']); git('symbolic-ref', 'HEAD', 'refs/heads/snapshot'); git('reset', '-q');
+  fs.rmSync(council, { recursive: true }); refused('another repository at the same path');
+  assert.equal(fs.existsSync(file), false);
+});
+
+test('council policy guard needs a committed, unmodified council before it accepts a switch', async t => {
+  for (const [name, prepare] of Object.entries({
+    'modified file': ({ council }) => fs.appendFileSync(path.join(council, '.gitignore'), '/extra\n'),
+    'untracked file': ({ council }) => fs.writeFileSync(path.join(council, 'notes.md'), 'x'),
+    'ignored override': ({ council }) => fs.writeFileSync(path.join(council, 'local.jsonc'), '{"version":2,"roles":{}}'),
+    'hidden edit': ({ council, git }) => { git('update-index', '--assume-unchanged', '.codex-council/.gitignore');
+      fs.appendFileSync(path.join(council, '.gitignore'), '/extra\n'); },
+    'detached start': ({ git }) => git('checkout', '-q', '--detach'),
+  })) {
+    const context = await switchableCheckout(t), { root, council, git, unassigned } = context;
+    prepare(context);
+    const guard = context.guard();
+    assert.doesNotThrow(() => guard.assertCurrent(), name + ' still works in place');
+    git('update-index', '--no-assume-unchanged', '.codex-council/.gitignore'); git('checkout', '-q', '-f', 'snapshot');
+    fs.rmSync(council, { recursive: true, force: true });
+    assert.throws(() => unassigned(guard), undefined, name); assert.equal(root, context.root);
+  }
+  const ready = await switchableCheckout(t);
+  fs.writeFileSync(path.join(ready.council, 'model-catalog.jsonc'), '{}');
+  const guard = ready.guard(); ready.git('checkout', '-q', 'snapshot');
+  assert.deepEqual(fs.readdirSync(ready.council), ['model-catalog.jsonc']);
+  assert.doesNotThrow(() => ready.unassigned(guard), 'the generated catalog is not policy');
+});
+
+test('council policy guard proves an unchanged policy-free checkout without starting Git again', async t => {
+  const { git, unassigned, guard: create } = await switchableCheckout(t), runs = countGit(t), guard = create();
+  git('checkout', '-q', 'snapshot');
+  for (let i = 0; i < 3; i++) unassigned(guard);
+  assert.equal(runs(() => { for (let i = 0; i < 25; i++) unassigned(guard); }), 0);
+  assert.ok(runs(() => { git('commit', '-q', '--allow-empty', '-m', 'later'); unassigned(guard); }) > 1);
+});
+
 // Count real Git processes through a PATH shim, not an injected fake.
 function countGit(t) {
   const bin = fs.mkdtempSync(path.join(os.tmpdir(), 'acp-council-git-')), log = path.join(bin, 'log');
@@ -273,7 +377,8 @@ test('council policy guard starts no Git process while every resolution input is
   const { root, linked, revision } = await guardedCheckouts(t), runs = countGit(t);
   for (const checkout of [root, linked]) {
     let guard;
-    assert.equal(runs(() => { guard = createCouncilPolicyGuard(checkout, revision); }), 2);
+    // Two runs resolve the checkout; the rest find no committed council on a branch to return to.
+    assert.equal(runs(() => { guard = createCouncilPolicyGuard(checkout, revision); }), checkout === root ? 4 : 3);
     assert.equal(runs(() => { for (let i = 0; i < 25; i++) guard.assertCurrent(); }), 0);
     // An ordinary configuration edit is accepted, but only after asking Git again.
     execFileSync('git', ['-C', root, 'config', 'user.name', 'changed-' + path.basename(checkout)]);
